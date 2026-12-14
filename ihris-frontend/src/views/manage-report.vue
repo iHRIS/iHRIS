@@ -165,114 +165,70 @@ export default {
     flattener: "fhir2es"
   }),
   created() {
-    fetch("/config/getParameters").then((response) => {
-      response.json().then(({fhir, site}) => {
-            if (fhir?.flattener) {
-              this.flattener = fhir.flattener
-            }
-            if (this.flattener === "fhir2es") {
-              let url = `/es/syncdata/_search`
-              let syncData = undefined
-              fetch(url).then((response) => {
-                response.json().then((data) => {
-                  syncData = data;
-                  if (site?.nav?.menu?.reports?.menu) {
-                    let reportMenu = site.nav.menu.reports.menu
-                    let menuName = Object.keys(reportMenu)
-                    for (const key of menuName) {
-                      if (reportMenu[key]?.menu) {
-                        let nestedMenuKeys = Object.keys(reportMenu[key].menu)
-                        for (const internalKey of nestedMenuKeys) {
-                          let reportDetails = reportMenu[key].menu[internalKey]
-                          let url = `/fhir/Basic/${reportMenu[key].menu[internalKey].url.split("/").pop()}`
-                          fetch(url).then((response) => {
-                            response.json().then((data) => {
-                              reportDetails.reportFhirID = data.id
-                              reportDetails.reportFhirMeta = data.meta
-                              let indexName = data?.extension?.find(x => x.url === "http://ihris.org/fhir/StructureDefinition/iHRISReportDetails")?.extension.find(y => y.url === "name")?.valueString
-                              reportDetails["indexName"] = indexName
-                              if (syncData) {
-                                let data = syncData.hits.hits.find(x => x._id === indexName)
-                                if (data) {
-                                  reportDetails["last_began_indexing_time"] = data["_source"].lastBeganIndexingTime
-                                  reportDetails["last_ended_indexing_time"] = data["_source"].lastEndedIndexingTime
-                                }
-                              }
-                              if (reportDetails?.reportFhirMeta) {
-                                this.reportData.push(reportDetails)
-                              }
-                            })
-                          })
-                        }
-                      } else {
-                        let reportDetails = reportMenu[key]
-                        let url = `/fhir/Basic/${reportMenu[key].url.split("/").pop()}`
-                        fetch(url).then((response) => {
-                          response.json().then((data) => {
-                            reportDetails.reportFhirID = data.id
-                            reportDetails.reportFhirMeta = data.meta
-                            let indexName = data?.extension?.find(x => x.url === "http://ihris.org/fhir/StructureDefinition/iHRISReportDetails")?.extension.find(y => y.url === "name")?.valueString
-                            reportDetails["indexName"] = indexName
-                            if (syncData) {
-                              let data = syncData.hits.hits.find(x => x._id === indexName)
-                              if (data) {
-                                reportDetails["last_began_indexing_time"] = data["_source"].lastBeganIndexingTime
-                                reportDetails["last_ended_indexing_time"] = data["_source"].lastEndedIndexingTime
-                              }
-                            }
-                            this.reportData.push(reportDetails)
-                          })
-                        })
-                      }
-                    }
-                  }
-                })
-              })
-            } else {
-              let url = '/fhir2sql/reportData/fhir2sqlsyncdata'
-              let fhir2sqlsyncdata = undefined
-              fetch(url, {
-                method: "POST", headers: {
-                  "Content-Type": "application/json",
-                },
-              }).then((response) => {
-                response.json().then((response) => {
-                  fhir2sqlsyncdata = response
-                  if (site?.nav?.menu?.reports?.menu) {
-                    let reportMenu = site.nav.menu.reports.menu
-                    let menuName = Object.keys(reportMenu)
-                    for (const key of menuName) {
-                      let reportDetails = reportMenu[key]
-                      let url = `/fhir/Basic/${reportMenu[key].url.split("/").pop()}`
-                      fetch(url).then((response) => {
-                        response.json().then((data) => {
-                          let indexName = data?.extension?.find(x => x.url === "http://ihris.org/fhir/StructureDefinition/iHRISReportDetails")?.extension.find(y => y.url === "name")?.valueString
-                          reportDetails["indexName"] = indexName
-                          reportDetails.reportFhirID = data.id
-                          reportDetails.reportFhirMeta = data.meta
-                          if (fhir2sqlsyncdata) {
-                            let reportInfo = fhir2sqlsyncdata.find(x => x.id === indexName)
-                            if (reportInfo) {
-                              reportDetails["last_began_indexing_time"] = reportInfo["last_began_indexing_time"]
-                              reportDetails["last_ended_indexing_time"] = reportInfo["last_ended_indexing_time"]
-                            }
-                          }
-                          this.reportData.push(reportDetails)
-                        })
-                      })
-                    }
-                  }
-                })
-              })
-
-            }
-          }
-      )
-    })
-    console.log(this.reportData)
+    this.loadReports()
   },
   methods:
       {
+        // Every menu entry that opens a report. The menus can have any name and
+        // any depth, so look at the address and not at the name
+        reportEntries(menu) {
+          return Object.values(menu || {}).flatMap((entry) => {
+            if (entry.menu) return this.reportEntries(entry.menu)
+            return /^\/?report\/[^/]+$/.test(entry.url || "") ? [entry] : []
+          })
+        },
+        async getJson(url, options) {
+          const response = await fetch(url, options)
+          if (!response.ok) throw new Error(`${url} answered ${response.status}`)
+          return response.json()
+        },
+        /** When each report was last refreshed, by index name. */
+        async refreshTimes() {
+          try {
+            if (this.flattener === "fhir2es") {
+              const data = await this.getJson("/es/syncdata/_search")
+              return Object.fromEntries(data.hits.hits.map((hit) => [hit._id, {
+                last_began_indexing_time: hit._source.lastBeganIndexingTime,
+                last_ended_indexing_time: hit._source.lastEndedIndexingTime
+              }]))
+            }
+            const rows = await this.getJson("/fhir2sql/reportData/fhir2sqlsyncdata", {
+              method: "POST", headers: {
+                "Content-Type": "application/json",
+              },
+            })
+            return Object.fromEntries(rows.map((row) => [row.id, {
+              last_began_indexing_time: row.last_began_indexing_time,
+              last_ended_indexing_time: row.last_ended_indexing_time
+            }]))
+          } catch (err) {
+            // Still list the reports, so that they can be refreshed
+            console.log(err)
+            return {}
+          }
+        },
+        async loadReports() {
+          const site = await this.getJson("/config/site")
+          this.flattener = site.fhirFlattener || this.flattener
+          const times = await this.refreshTimes()
+          const details = "http://ihris.org/fhir/StructureDefinition/iHRISReportDetails"
+          for (const entry of this.reportEntries(site.nav?.menu)) {
+            try {
+              const report = await this.getJson(`/fhir/Basic/${entry.url.split("/").pop()}`)
+              const indexName = report.extension?.find(x => x.url === details)
+                ?.extension.find(y => y.url === "name")?.valueString
+              this.reportData.push({
+                ...entry,
+                ...times[indexName],
+                indexName,
+                reportFhirID: report.id,
+                reportFhirMeta: report.meta
+              })
+            } catch (err) {
+              console.log(err)
+            }
+          }
+        },
         cacheIndex(indexName, cacheTime) {
           this.cachingIndex = true
           this.cachingIndexName = indexName
@@ -280,12 +236,9 @@ export default {
           if (cacheTime) {
             url = `/es/cache/${indexName}/${cacheTime}`
           }
-          fetch(url).then((response) => {
-            if (response.status === 200) {
-              this.cachingIndex = false
-              this.cachingIndexName = ""
-            }
-          }).catch(() => {
+          fetch(url).catch((err) => {
+            console.log(err)
+          }).then(() => {
             this.cachingIndex = false
             this.cachingIndexName = ""
           })

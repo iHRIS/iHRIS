@@ -125,20 +125,32 @@ router.get("/site", async function (req, res) {
     res.status(200).json(site);
 });
 
-router.get('/reload', function (req, res) {
-    nconf.loadRemote().then(() => {
-        res.status(200).json({ok: true, conf: nconf.get()})
-    }).catch(err => {
-        res.status(400).json({ok: false, err: err})
-    })
-})
+/*
+ * SECURITY - please read before changing anything here.
+ *
+ * The configuration holds secrets: the keys that sign logins, and the mail,
+ * database and Elasticsearch passwords. Two routes used to send it to anyone
+ * who was logged in:
+ *   - GET /config/reload, which replied with the whole configuration. Nothing
+ *     used it, so it was removed. Do NOT add it back. To load changed settings,
+ *     restart iHRIS.
+ *   - GET /config/getParameters, which replied with any setting asked for, and
+ *     with all of them when no key was given. Do NOT open it up again.
+ *
+ * A page that needs another setting: add that one exact key below, and only if
+ * every logged-in user may see it and everything under it. Never add a secret,
+ * a password, a user name or a whole section such as "auth" or "fhir".
+ */
+const PUBLIC_PARAMETERS = [
+    'shortname:profile',
+    'defaults:fields:Location.partOf:initialValue'
+]
 
 router.get('/getParameters', (req, res) => {
-    let keyRes = {}
-    if(nconf.get(req.query.key)) {
-        keyRes = nconf.get(req.query.key)
+    if (!PUBLIC_PARAMETERS.includes(req.query.key)) {
+        return res.status(403).json(outcomes.DENIED)
     }
-    res.json(keyRes)
+    res.json(nconf.get(req.query.key) || {})
 })
 
 const getDefinition = (resource) => {
