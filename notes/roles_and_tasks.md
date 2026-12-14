@@ -1,5 +1,7 @@
 # Permissions
 
+For reports, see [Who can open a report](report_access.md).
+
 Roles are a Basic profile with the following fields:
 
 * primary[1..1] - boolean for filtering to assign to users

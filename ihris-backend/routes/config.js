@@ -9,6 +9,7 @@ const nconf = require('../modules/config')
 const fhirAxios = nconf.fhirAxios
 const outcomes = ihrissmartrequire('config/operationOutcomes')
 const fhirDefinition = require('../modules/fhir/fhirDefinition')
+const reportAccess = require('../modules/reportAccess')
 const mixin = require('../mixin/generalMixin')
 const crypto = require('crypto')
 const logger = require('../winston')
@@ -1874,10 +1875,11 @@ router.get('/report/es/:report', (req, res) => {
     if (!req.user) {
         return res.status(401).json(outcomes.NOTLOGGEDIN)
     }
-    let allowed = req.user.hasPermissionByName("read", "Basic", report)
-    // Limited access to these don't make sense so not allowing it for now
-    if (allowed !== true) {
-        return res.status(401).json(outcomes.DENIED)
+    // SECURITY: a task controls who can open a report, for people and for other
+    // systems. The same rule protects its data in routes/fhir2es.js.
+    // See notes/report_access.md
+    if (!reportAccess.canOpenReport(req.user, report)) {
+        return res.status(403).json(outcomes.DENIED)
     }
     fhirAxios.read("Basic", report).then(async (resource) => {
         let reportName

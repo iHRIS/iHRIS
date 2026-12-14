@@ -14,12 +14,62 @@ const es = require('../modules/es')
 const nconf = require('../modules/config')
 const fhirAxios = require('../modules/fhir/fhirAxios')
 const outcomes = ihrissmartrequire('config/operationOutcomes')
+const reportAccess = require('../modules/reportAccess')
 
-router.get('/cache/:index/:cacheTime?', async (req, res) => {
+/*
+ * A task controls who can open a report, for people and for other systems that
+ * use a token. How it works and how to set it up: notes/report_access.md
+ *
+ * SECURITY: every route here must go through reportAccess. Being logged in is
+ * not enough: these reports hold staff data, and Elasticsearch answers with
+ * the server's own account, so it does not know who is asking.
+ *
+ * Never send an index, a script or a query to Elasticsearch as it came from
+ * the browser. Use reportsFor() and buildSearch().
+ */
+const refuse = (res, err) => {
+  if (err instanceof reportAccess.Refused) {
+    return res.status(403).json({
+      resourceType: 'OperationOutcome',
+      issue: [{ severity: 'error', code: 'forbidden', diagnostics: err.message }]
+    })
+  }
+  logger.error(err.message)
+  return res.status(500).send()
+}
+
+/** Puts the reports on this index that the user may open in req.reports. */
+const mayOpenIndex = (req, res, next) => {
   if (!req.user) {
     return res.status(401).json(outcomes.NOTLOGGEDIN)
   }
-  let indexName = req.params.index
+  reportAccess.reportsFor(req.user, req.params.index).then((reports) => {
+    req.reports = reports
+    next()
+  }).catch((err) => refuse(res, err))
+}
+
+const mayManageReports = (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json(outcomes.NOTLOGGEDIN)
+  }
+  if (!reportAccess.canManageReports(req.user)) {
+    return res.status(403).json(outcomes.DENIED)
+  }
+  next()
+}
+
+// Here :report is the ID of the report, not the name of its index
+router.get('/cache/:report/:cacheTime?', mayManageReports, async (req, res) => {
+  let reportID = req.params.report
+  try {
+    const reports = await reportAccess.allReports()
+    if (!reports.some((report) => report.id === reportID)) {
+      return res.status(404).json(outcomes.DENIED)
+    }
+  } catch (err) {
+    return refuse(res, err)
+  }
   let cacheTime = req.params.cacheTime || ""
   let server = nconf.get('elasticsearch:base') || "http://localhost:9200"
   let username = nconf.get("elasticsearch:username")
@@ -35,7 +85,7 @@ router.get('/cache/:index/:cacheTime?', async (req, res) => {
       FHIRBaseURL: nconf.get("fhir:base") || "http://localhost:8080/hapi/fhir",
       FHIRUsername: nconf.get("fhir:username"),
       FHIRPassword: nconf.get("fhir:password"),
-      relationshipsIDs: [indexName],
+      relationshipsIDs: [reportID],
       since: cacheTime,
     }
     let caching = new CacheFhirToES(cacheConfig)
@@ -51,7 +101,7 @@ router.get('/cache/:index/:cacheTime?', async (req, res) => {
       FHIRBaseURL: nconf.get("fhir:base") || "http://localhost:8080/hapi/fhir",
       FHIRUsername: nconf.get("fhir:username"),
       FHIRPassword: nconf.get("fhir:password"),
-      relationshipsIDs: [indexName],
+      relationshipsIDs: [reportID],
       ESModulesBasePath: nconf.get("app:site:path") + "/modules/es",
       DBConnection: {
         database: nconf.get("database:name"),
@@ -88,7 +138,7 @@ router.get('/indices', (req, res) => {
         let index = details.extension && details.extension.find((ext) => {
           return ext.url === 'name'
         })?.valueString
-        if(index) {
+        if(index && reportAccess.canOpenReport(req.user, rel.resource.id)) {
           let url = URI(nconf.get('elasticsearch:base')).segment(index)
           url = url.toString()
           axios({
@@ -181,11 +231,11 @@ router.get('/indices', (req, res) => {
   }
 })
 
-router.get('/listFields/:index', (req, res) => {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN)
-  }
+router.get('/listFields/:index', mayOpenIndex, (req, res) => {
   let id = req.query.id
+  if (!req.reports.some((report) => report.id === id)) {
+    return res.status(403).json(outcomes.DENIED)
+  }
   let index = req.params.index
   let relationship = {}
   let mappings = {}
@@ -259,123 +309,120 @@ router.get('/listFields/:index', (req, res) => {
   })
 })
 
-router.post("/export/:format/:index", (req, res) => {
-  if ( !req.user ) {
-    return res.status(401).json(outcomes.NOTLOGGEDIN)
+router.post("/export/:format/:index", mayOpenIndex, (req, res) => {
+  let searchQry
+  try {
+    searchQry = reportAccess.buildSearch(req.user, req.reports, req.body.query, {
+      scripts: req.body.scripts,
+      askedForOwnArea: req.body.reportOptions?.locationBasedConstraint
+    })
+  } catch (err) {
+    return refuse(res, err)
   }
-  
+  const headers = req.body.headers
+  if (!Array.isArray(headers) || !headers.every((h) => h && typeof h === 'object')) {
+    return res.status(400).send()
+  }
   if(req.params.format === 'xlsx') {
-    return excelExport(req, res)
+    return excelExport(req, res, searchQry)
   } else if(req.params.format === 'csv') {
-    return csvExport(req, res)
+    return csvExport(req, res, searchQry)
   }
+  return res.status(400).send()
 });
 
-router.get('/:index/:operation?', (req, res) => {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN)
-  }
-  let indexName = req.params.index
-  let operation = req.params.operation
-  let from = req.query.from
-  let size = req.query.size
-  let url = URI(nconf.get('elasticsearch:base')).segment(indexName)
-  if(operation) {
-    url = url.segment(operation)
-  }
-  if(from) {
-    url = url.addQuery('from', from)
-  }
-  if(size) {
-    url = url.addQuery('size', size)
-  }
-  url = url.toString()
-  axios({
-    method: 'GET',
-    url,
-    auth: {
-      username: nconf.get('elasticsearch:username'),
-      password: nconf.get('elasticsearch:password'),
-    }
-  }).then((response) => {
-    res.status(200).json(response.data)
-  }).catch((err) => {
-    logger.error(err.message);
-    return res.status(500).send()
-  })
+// The label becomes part of a file name and of a sheet name
+const safeLabel = (label) =>
+  String(label || '').replace(/[^\p{L}\p{N} _-]/gu, ' ').trim().slice(0, 31) || 'report'
+
+// When each report was last refreshed, for the "Manage report" page
+router.get('/syncdata/_search', mayManageReports, (req, res) => {
+  sendSearch(res, 'syncdata', '_search', { size: 1000 })
 })
 
-router.post('/:index/:operation?', (req, res) => {
-  if (!req.user) {
-    return res.status(401).json(outcomes.NOTLOGGEDIN)
+const askElastic = (index, operation, data, query = {}) => axios({
+  method: 'GET',
+  url: URI(nconf.get('elasticsearch:base')).segment(index).segment(operation).addQuery(query).toString(),
+  auth: {
+    username: nconf.get('elasticsearch:username'),
+    password: nconf.get('elasticsearch:password'),
+  },
+  data
+})
+
+/** Keeps values from outside the user's own area out of the lists of a chart. */
+const hideOutsideValues = async (index, body, limit) => {
+  for (const list of reportAccess.listsWithZero(body.aggs || body.aggregations)) {
+    let values = []
+    if (typeof list.field === 'string') {
+      const response = await askElastic(index, '_search', {
+        size: 0,
+        query: { bool: { filter: [limit] } },
+        aggs: { values: { terms: { field: list.field, size: 10000 } } }
+      })
+      values = response.data.aggregations.values.buckets.map((b) => b.key_as_string ?? b.key)
+    }
+    if (values.length) {
+      list.include = values
+      delete list.exclude
+    } else {
+      list.min_doc_count = 1
+    }
   }
-  let indexName = req.params.index
-  let operation = req.params.operation
-  let reportOptions = req.body.reportOptions
-  delete req.body.reportOptions
-  let body = req.body
-  if(reportOptions.locationBasedConstraint) {
-    let userLocExt = req.user.resource.extension && req.user.resource.extension.find((ext) => {
-      return ext.url === 'http://ihris.org/fhir/StructureDefinition/ihris-user-location'
+}
+
+const search = async (req, res) => {
+  const operation = req.params.operation
+  if (!['_search', '_count'].includes(operation)) {
+    return res.status(403).json(outcomes.DENIED)
+  }
+  let body
+  try {
+    body = reportAccess.buildSearch(req.user, req.reports, req.body, {
+      scripts: req.body?.scripts,
+      askedForOwnArea: req.body?.reportOptions?.locationBasedConstraint
     })
-    if(userLocExt) {
-      let userLoc = userLocExt.valueReference.reference
-      if(userLoc) {
-        body.query.bool.must.push({
-          script: {
-            script: {
-              source: `if(doc['ihris-related-group.keyword'].size() != 0) {if(doc['ihris-related-group.keyword'].value.contains('${userLoc}')){return true}}`,
-              lang: "painless"
-            }
-          }
-        })
-      }
+    const limit = reportAccess.ownAreaFilter(
+      req.user, req.reports, req.body?.reportOptions?.locationBasedConstraint
+    )
+    if (limit) {
+      await hideOutsideValues(req.params.index, body, limit)
+    }
+  } catch (err) {
+    return refuse(res, err)
+  }
+  if (operation === '_count') {
+    body = body.query ? { query: body.query } : {}
+  }
+  const query = {}
+  for (const name of ['size', 'from']) {
+    if (operation === '_search' && /^\d+$/.test(req.query[name])) {
+      query[name] = req.query[name]
     }
   }
-  if(body.scripts && body.scripts.length) {
-    body._source = true
-    body.script_fields = {}
-    for(let script of body.scripts) {
-      body.script_fields[script.field] = {
-        script: {
-          source: `${script.script}`
-        }
-      }
-    }
+  if (req.query.filter_path === 'aggregations') {
+    query.filter_path = 'aggregations'
   }
-  delete body.scripts
-  let url = URI(nconf.get('elasticsearch:base')).segment(indexName)
-  if(operation) {
-    url = url.segment(operation)
-  }
-  if(req.query) {
-    for (let query in req.query) {
-      url = url.addQuery(query, req.query[query])
-    }
-  }
-  url = url.toString()
-  axios({
-    method: 'GET',
-    url,
-    auth: {
-      username: nconf.get('elasticsearch:username'),
-      password: nconf.get('elasticsearch:password'),
-    },
-    data: body
-  }).then((response) => {
+  sendSearch(res, req.params.index, operation, body, query)
+}
+router.get('/:index/:operation?', mayOpenIndex, search)
+router.post('/:index/:operation?', mayOpenIndex, search)
+
+const sendSearch = (res, index, operation, data, query = {}) => {
+  askElastic(index, operation, data, query).then((response) => {
     res.status(200).json(response.data)
   }).catch((err) => {
     logger.error(err.message);
     return res.status(500).send()
   })
-})
+}
 
-router.get('/populateFilter/:index/:field', (req, res) => {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN)
-  }
+router.get('/populateFilter/:index/:field', mayOpenIndex, (req, res) => {
   let indexName = req.params.index
   let field = req.params.field
+  if (!req.reports.some((report) => report.fields.some((f) => f.name === field))) {
+    return res.status(403).json(outcomes.DENIED)
+  }
   const dataType = req.query.dataType
   const hasKeyword = req.query.hasKeyword
 
@@ -394,6 +441,11 @@ router.get('/populateFilter/:index/:field', (req, res) => {
         }
       }
     }
+  }
+  // The list must not show values from outside the user's own area
+  const limit = reportAccess.ownAreaFilter(req.user, req.reports)
+  if (limit) {
+    body.query = { bool: { filter: [limit] } }
   }
   let url = URI(nconf.get('elasticsearch:base')).segment(indexName).segment('_search').toString()
   let next = true
@@ -448,42 +500,11 @@ router.get('/populateFilter/:index/:field', (req, res) => {
   // })
 })
 
-function csvExport(req, res) {
-  let searchQry = req.body.query;
+function csvExport(req, res, searchQry) {
   let headers = req.body.headers;
-  let label = req.body.label;
-  let reportOptions = req.body.reportOptions
+  let label = safeLabel(req.body.label);
   let isSelected = req.body.selected;
 
-  if(reportOptions.locationBasedConstraint) {
-    let userLocExt = req.user.resource.extension && req.user.resource.extension.find((ext) => {
-      return ext.url === 'http://ihris.org/fhir/StructureDefinition/ihris-user-location'
-    })
-    if(userLocExt) {
-      let userLoc = userLocExt.valueReference.reference
-      if(userLoc) {
-        searchQry.query.bool.must.push({
-          script: {
-            script: {
-              source: `if(doc['ihris-related-group.keyword'].size() != 0) {if(doc['ihris-related-group.keyword'].value.contains('${userLoc}')){return true}}`,
-              lang: "painless"
-            }
-          }
-        })
-      }
-    }
-  }
-  if(req.body.scripts && req.body.scripts.length) {
-    searchQry._source = true
-    searchQry.script_fields = {}
-    for(let script of req.body.scripts) {
-      searchQry.script_fields[script.field] = {
-        script: {
-          source: `${script.script}`
-        }
-      }
-    }
-  }
   if (isSelected && isSelected.length > 0) {
     let rows = "";
     for (let header of headers) {
@@ -522,7 +543,7 @@ function csvExport(req, res) {
     if (fs.existsSync(fileName)) {
       res.download(fileName);
       setTimeout(() => {
-        fs.unlinkSync(fileName);
+        fs.rm(fileName, { force: true }, () => {});
       }, 240000);
       // res.send(fileName.replace(`${__dirname}/..`, ""));
     }
@@ -546,7 +567,7 @@ function csvExport(req, res) {
             let row;
             for (let header of headers) {
               if (row === undefined) {
-                if ((doc._source[header.value] === null || doc._source[header.value] === undefined) && (doc.fields[header.value] === null || doc.fields[header.value] === undefined)) {
+                if ((doc._source[header.value] === null || doc._source[header.value] === undefined) && (doc.fields?.[header.value] === null || doc.fields?.[header.value] === undefined)) {
                   row = " ";
                 } else if(doc.fields && doc.fields[header.value]) {
                   row = '"' + doc.fields[header.value][0] + '"';
@@ -554,7 +575,7 @@ function csvExport(req, res) {
                   row = '"' + doc._source[header.value] + '"';
                 }
               } else {
-                if ((doc._source[header.value] === null || doc._source[header.value] === undefined) && (doc.fields[header.value] === null || doc.fields[header.value] === undefined)) {
+                if ((doc._source[header.value] === null || doc._source[header.value] === undefined) && (doc.fields?.[header.value] === null || doc.fields?.[header.value] === undefined)) {
                   row += ",";
                 } else if(doc.fields && doc.fields[header.value]) {
                   row += "," + '"' + doc.fields[header.value][0] + '"';
@@ -573,7 +594,7 @@ function csvExport(req, res) {
           if (fs.existsSync(fileName)) {
             res.download(fileName);
             setTimeout(() => {
-              fs.unlinkSync(fileName);
+              fs.rm(fileName, { force: true }, () => {});
             }, 240000);
             // res.send(fileName.replace(`${__dirname}/..`, ""));
           }
@@ -583,42 +604,9 @@ function csvExport(req, res) {
   }
 }
 
-function excelExport(req, res) {
-  let searchQry = req.body.query;
+function excelExport(req, res, searchQry) {
   let headers = req.body.headers;
-  let label = req.body.label;
-  let reportOptions = req.body.reportOptions
-  let isSelected = req.body.selected;
-
-  if(reportOptions?.locationBasedConstraint) {
-    let userLocExt = req.user.resource.extension && req.user.resource.extension.find((ext) => {
-      return ext.url === 'http://ihris.org/fhir/StructureDefinition/ihris-user-location'
-    })
-    if(userLocExt) {
-      let userLoc = userLocExt.valueReference.reference
-      if(userLoc) {
-        searchQry.query.bool.must.push({
-          script: {
-            script: {
-              source: `if(doc['ihris-related-group.keyword'].size() != 0) {if(doc['ihris-related-group.keyword'].value.contains('${userLoc}')){return true}}`,
-              lang: "painless"
-            }
-          }
-        })
-      }
-    }
-  }
-  if(req.body.scripts && req.body.scripts.length) {
-    searchQry._source = true
-    searchQry.script_fields = {}
-    for(let script of req.body.scripts) {
-      searchQry.script_fields[script.field] = {
-        script: {
-          source: `${script.script}`
-        }
-      }
-    }
-  }
+  let label = safeLabel(req.body.label);
 
   const workbook = new ExcelJS.Workbook();
   const report = workbook.addWorksheet(label, {
@@ -659,7 +647,7 @@ function excelExport(req, res) {
         res.download(fileName);
         //delete the file after 4 minutes
         setTimeout(() => {
-          fs.unlinkSync(fileName);
+          fs.rm(fileName, { force: true }, () => {});
         }, 240000);
       });
     }
