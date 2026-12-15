@@ -9,9 +9,12 @@ const workflowUser = {
     return new Promise( (resolve, reject) => {
       fhirQuestionnaire.processQuestionnaire(req.body).then(async(bundle) => {
         let person = bundle.entry[0].resource
-        let userEmail = person.telecom.find((tel) => {
+        let userEmail = ((person.telecom || []).find((tel) => {
           return tel.system === 'email'
-        }).value
+        }) || {}).value
+        if(!userEmail) {
+          return reject({message: "E-mail is required"})
+        }
         let initialPassword = person.extension.find((ext) => {
           return ext.url === 'http://ihris.org/fhir/StructureDefinition/initial-password'
         })
@@ -80,16 +83,22 @@ const workflowUser = {
         let iniPassInd = person.extension.findIndex((ext) => {
           return ext.url === 'http://ihris.org/fhir/StructureDefinition/initial-password'
         })
-        if(iniPassInd) {
+        // findIndex gives -1 when missing, and splice(-1) would remove the last
+        // extension (often the new password hash)
+        if(iniPassInd !== -1) {
           person.extension.splice(iniPassInd, 1)
         }
         let cIniPassInd = person.extension.findIndex((ext) => {
           return ext.url === 'http://ihris.org/fhir/StructureDefinition/confirm-initial-password'
         })
-        if(cIniPassInd) {
+        if(cIniPassInd !== -1) {
           person.extension.splice(cIniPassInd, 1)
         }
         return resolve(bundle)
+      }).catch((err) => {
+        // An error here would otherwise stop iHRIS
+        winston.error(err.message)
+        reject({ message: "Could not save the user" })
       })
     } )
   },

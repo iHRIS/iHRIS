@@ -10,6 +10,7 @@ const fhirModules = require('../modules/fhir/fhirModules')
 const outcomes = ihrissmartrequire('config/operationOutcomes')
 const logger = require('../winston')
 const fhirAudit = require('../modules/fhir/fhirAudit')
+const formPasswords = require('../modules/fhir/formPasswords')
 
 /** One AuditEvent for each record a form created or changed. */
 const recordSaved = (req, results) => {
@@ -32,6 +33,15 @@ router.post("/QuestionnaireResponse", (req, res, next) => {
     req.query.editing = JSON.parse(req.query.editing)
     if (!req.user) {
         return res.status(401).json(outcomes.NOTLOGGEDIN)
+    }
+
+    // The form itself is saved next (routes/fhir.js). Never store typed
+    // passwords in it: see modules/fhir/formPasswords.js
+    const saveForm = () => {
+        formPasswords.removeFromResponse(req.body).then(() => next()).catch((err) => {
+            logger.error(err.message)
+            return res.status(500).json(outcomes.ERROR)
+        })
     }
 
     const checkBundleForError = (bundle) => {
@@ -97,7 +107,7 @@ router.post("/QuestionnaireResponse", (req, res, next) => {
                         if (module.postProcess) {
                             module.postProcess(req, results).then(() => {
                                 fhirSecurity.postProcess(results, uuid).then((results) => {
-                                    next()
+                                    saveForm()
                                 }).catch((err) => {
                                     logger.error(err.message)
                                     return res.status(500).json({err: err.message})
@@ -108,7 +118,7 @@ router.post("/QuestionnaireResponse", (req, res, next) => {
                             })
                         } else {
                             fhirSecurity.postProcess(results, uuid).then((results) => {
-                                next()
+                                saveForm()
                             }).catch((err) => {
                                 logger.error(err.message)
                                 return res.status(500).json({err: err.message})
@@ -158,7 +168,7 @@ router.post("/QuestionnaireResponse", (req, res, next) => {
                         req.body.subject = {reference: results.entry[0].response.location}
                     }
                     fhirSecurity.postProcess(results, uuid).then((results) => {
-                        next()
+                        saveForm()
                     }).catch((err) => {
                         logger.error(err.message)
                         return res.status(500).json({err: err.message})
