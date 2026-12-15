@@ -284,6 +284,18 @@ Title:           "iHRIS Task To Navigate to evaluation"
 * extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#navigation
 * extension[attributes][0].extension[instance].valueId = "evaluation"
 
+// Lets a user change the texts of iHRIS and the translations of its code
+// lists with the Translator app (/translator). Administrators already can
+Instance:        ihris-task-translator
+InstanceOf:      IhrisTask
+Usage:           #example
+Title:           "iHRIS Task To Translate iHRIS"
+* code = IhrisResourceCodeSystem#task
+* extension[name].valueString = "translator"
+* extension[attributes][0].extension[permission].valueCode = IhrisTaskPermissionCodeSystem#special
+* extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#special
+* extension[attributes][0].extension[instance].valueId = "translator"
+
 Instance:        ihris-task-navigation-password
 InstanceOf:      IhrisTask
 Usage:           #example

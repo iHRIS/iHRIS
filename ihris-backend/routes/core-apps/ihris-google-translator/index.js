@@ -13,6 +13,65 @@ const logger = require("../../../winston");
 
 const onprogressTranslations = []
 
+/*
+ * SECURITY - please read before changing anything here.
+ *
+ * Only two addresses are open to everyone, because every page needs them,
+ * also before login: GET /getLocale/:locale and GET /getTranslatedLanguages.
+ *
+ * Everything else changes the texts of iHRIS or its code lists, or is used
+ * only by the Translator app. It needs the task "special" on "special" with
+ * the instance "translator" (administrators always have it). In December
+ * 2026 any logged-in user could change the labels, and /updateCodeSystem
+ * saved any record it was sent, including user accounts and roles.
+ *   - Do not add an address without this check.
+ *   - /updateCodeSystem changes only the translations of an existing code
+ *     list. Never save what the browser sends as it is.
+ *   - A language name is used in a file path: check it with LOCALE.
+ */
+const TASK = 'translator'
+const LOCALE = /^[A-Za-z]{2,3}([_-][A-Za-z0-9]{2,8})?$/
+const CHANGES = /^\/(addLanguage|translate|extractTexts|update|import|codeSystemTranslations|translateAllCodeSystem|updateCodeSystem)\b/
+const OPEN = [/^\/getLocale\/[^/]+$/, /^\/getTranslatedLanguages$/]
+
+const mayTranslate = (user) =>
+  !!user && !!user.hasPermissionByName &&
+  user.hasPermissionByName('special', 'special', TASK) === true
+
+router.use((req, res, next) => {
+  if (req.method === 'GET' && OPEN.some((path) => path.test(req.path))) {
+    return next()
+  }
+  if (!req.user || (req.user.resource && req.user.resource.id === 'ihris-user-loggedout')) {
+    return res.status(401).json(outcomes.NOTLOGGEDIN)
+  }
+  const who = 'Person/' + (req.user.resource && req.user.resource.id)
+  if (!mayTranslate(req.user)) {
+    logger.error(`${req.method} /translator${req.path} refused for ${who}. It needs the task special "${TASK}".`)
+    return res.status(403).json(outcomes.DENIED)
+  }
+  // Recorded at error level so that it shows with the default log settings
+  if (CHANGES.test(req.path)) {
+    logger.error(`Translator change: ${req.method} /translator${req.path} by ${who}`)
+  }
+  next()
+})
+
+for (const name of ['locale', 'from', 'to']) {
+  router.param(name, (req, res, next, value) => {
+    if (!LOCALE.test(value)) return res.status(400).json(outcomes.ERROR)
+    next()
+  })
+}
+
+// An error in an async route would otherwise stop iHRIS
+const safely = (route) => (req, res, next) => {
+  Promise.resolve(route(req, res, next)).catch((err) => {
+    logger.error(`/translator${req.path}: ${err.message}`)
+    if (!res.headersSent) res.status(500).send()
+  })
+}
+
 router.get("/languages", (req, res) => {
   let languages = []
   for(let key in translate.languages) {
@@ -26,24 +85,22 @@ router.get("/languages", (req, res) => {
   return res.status(200).json(languages)
 })
 
-router.post("/addLanguage/:locale", async(req, res) => {
-  if(req.user.resource && req.user.resource.id === 'ihris-user-loggedout') {
-    return res.status(401).json(outcomes.NOTLOGGEDIN);
-  }
+router.post("/addLanguage/:locale", safely(async (req, res) => {
   let locale = req.params.locale
   let localesPath = getLocalePath()
+  // Writing the empty file over an existing language would delete its texts
+  if (fs.existsSync(localesPath + locale + ".json")) {
+    return res.status(409).json(outcomes.ERROR)
+  }
   let enTrans = await fs.readFileSync(localesPath + "en.json", 'utf8')
   enTrans = JSON.parse(enTrans)
   let translation = enTrans
   truncateObjectValues(translation)
   await fs.writeFileSync(localesPath + locale + ".json", JSON.stringify(translation))
   return res.status(201).send()
-})
+}))
 
-router.get("/translate/:from/:to/:type?", async(req, res) => {
-  if(req.user.resource && req.user.resource.id === 'ihris-user-loggedout') {
-    return res.status(401).json(outcomes.NOTLOGGEDIN);
-  }
+router.get("/translate/:from/:to/:type?", safely(async (req, res) => {
   let localesPath = getLocalePath()
   let from = ihrissmartrequire("locales/" + req.params.from + ".json")
   let translations = {}
@@ -56,7 +113,9 @@ router.get("/translate/:from/:to/:type?", async(req, res) => {
     type: req.params.type
   })
   let interval
-  translator(from, translations, req.params.from, req.params.to, req.params.type).then(async() => {
+  translator(from, translations, req.params.from, req.params.to, req.params.type).catch(() => {
+    logger.error(`Some texts could not be translated to ${req.params.to}`)
+  }).then(async() => {
     let ind = onprogressTranslations.findIndex((loc) => {
       return loc.locale === req.params.to
     })
@@ -72,9 +131,9 @@ router.get("/translate/:from/:to/:type?", async(req, res) => {
     await fs.writeFileSync(localesPath + req.params.to + ".json", JSON.stringify(translations, 0, 2))
   }, 1000);
   return res.status(200).json()
-})
+}))
 
-router.get("/translationCount/:from/:to", async(req, res) => {
+router.get("/translationCount/:from/:to", safely(async (req, res) => {
   let transRunDet = onprogressTranslations.find((loc) => {
     return loc.locale === req.params.to
   })
@@ -96,9 +155,9 @@ router.get("/translationCount/:from/:to", async(req, res) => {
     to: totalTo.count,
     running
   })
-})
+}))
 
-router.get("/getTranslatedLanguages", async(req, res) => {
+router.get("/getTranslatedLanguages", safely(async (req, res) => {
   let localesPath = getLocalePath()
   const files = await fs.readdirSync(localesPath);
   let translations = []
@@ -123,12 +182,9 @@ router.get("/getTranslatedLanguages", async(req, res) => {
     })
   }
   return res.json(translations)
-})
+}))
 
-router.get("/extractTexts/:locale", async(req, res) => {
-  if(req.user.resource && req.user.resource.id === 'ihris-user-loggedout') {
-    return res.status(401).json(outcomes.NOTLOGGEDIN);
-  }
+router.get("/extractTexts/:locale", safely(async (req, res) => {
   if(req.params.locale === 'en') {
     extractTexts().then(() => {
       return res.status(200).send()
@@ -182,9 +238,9 @@ router.get("/extractTexts/:locale", async(req, res) => {
       }
     }
   }
-})
+}))
 
-router.get("/getLocale/:locale", async(req, res) => {
+router.get("/getLocale/:locale", safely(async (req, res) => {
   let localesPath = getLocalePath()
   if(!translate.languages.isSupported(req.params.locale)) {
     return res.status(400).send()
@@ -192,9 +248,9 @@ router.get("/getLocale/:locale", async(req, res) => {
   let translations = await fs.readFileSync(localesPath + req.params.locale + ".json", 'utf8')
   translations = JSON.parse(translations)
   return res.json(translations)
-})
+}))
 
-router.get("/getLocales", async(req, res) => {
+router.get("/getLocales", safely(async (req, res) => {
   let localesPath = getLocalePath()
   const files = await fs.readdirSync(localesPath);
   let locales = {
@@ -210,9 +266,9 @@ router.get("/getLocales", async(req, res) => {
     locales.messages[file.split(".")[0]] = locale
   }
   return res.json(locales)
-})
+}))
 
-router.get("/getTranslations/:locale", async(req, res) => {
+router.get("/getTranslations/:locale", safely(async (req, res) => {
   let localesPath = getLocalePath()
   let otherLang
   /*if(!translate.languages.isSupported(req.params.locale)) {
@@ -274,17 +330,24 @@ router.get("/getTranslations/:locale", async(req, res) => {
     language: language,
     translations: flattranslations
   })
-})
+}))
 
-router.put("/update", async(req, res) => {
-  if(req.user.resource && req.user.resource.id === 'ihris-user-loggedout') {
-    return res.status(401).json(outcomes.NOTLOGGEDIN);
+router.put("/update", safely(async (req, res) => {
+  const { locale, path, text } = req.body || {}
+  if (!LOCALE.test(locale) || typeof path !== 'string' || typeof text !== 'string') {
+    return res.status(400).json(outcomes.ERROR)
   }
   let localesPath = getLocalePath()
   let translations = await fs.readFileSync(localesPath + req.body.locale + ".json", 'utf8')
   translations = JSON.parse(translations)
   let enTrans = await fs.readFileSync(localesPath + "en.json", 'utf8')
   enTrans = JSON.parse(enTrans)
+  // The key must lead to an English text. Anything else, such as
+  // "__proto__", could change objects that the whole of iHRIS uses
+  if (typeof path.split("___").reduce((en, key) =>
+    en && typeof en === "object" && Object.prototype.hasOwnProperty.call(en, key) ? en[key] : undefined, enTrans) !== "string") {
+    return res.status(400).json(outcomes.ERROR)
+  }
   let transPath = translations
   let enPath = enTrans
   for(let key of req.body.path.split("___")) {
@@ -304,12 +367,9 @@ router.put("/update", async(req, res) => {
   }
   await fs.writeFileSync(ihrissmartrequire.path("locales/" + req.body.locale + ".json"), JSON.stringify(translations, 0, 2))
   return res.status(200).send()
-})
+}))
 
-router.get("/export/:locale", async(req, res) => {
-  if(req.user.resource && req.user.resource.id === 'ihris-user-loggedout') {
-    return res.status(401).json(outcomes.NOTLOGGEDIN);
-  }
+router.get("/export/:locale", safely(async (req, res) => {
   let xlsx = require("json-as-xlsx")
   let localesPath = getLocalePath()
   let translations = await fs.readFileSync(localesPath + req.params.locale + ".json", 'utf8')
@@ -369,12 +429,9 @@ router.get("/export/:locale", async(req, res) => {
       }
     }
   }
-})
+}))
 
-router.post('/import/:locale', async(req, res) => {
-  if(req.user.resource && req.user.resource.id === 'ihris-user-loggedout') {
-    return res.status(401).json(outcomes.NOTLOGGEDIN);
-  }
+router.post('/import/:locale', safely(async (req, res) => {
   const XLSX = require("xlsx")
   let workbook = XLSX.read(req.files.translation.data)
   let sheetname
@@ -443,55 +500,78 @@ router.post('/import/:locale', async(req, res) => {
       }
     }
   }
-})
+}))
 
-router.get("/codeSystemTranslations/:locale/:id", async (req, res) => {
-  let locale = req.params.locale
-  let id = req.params.id
-  let codeSystem = await fhirAxios.read("CodeSystem", id)
-  codeSystem = await translatorCodeSystem(codeSystem, "en", locale)
-  fhirAxios.update(codeSystem).then(() => {
-     incrementValueSetVersion(codeSystem.url)
-    return res.status(200).json({'success': true});
-  }).catch((err) => {
-    return res.status(400).json({'success': true, 'error': err});
-  })
-})
+router.get("/codeSystemTranslations/:locale/:id", safely(async (req, res) => {
+  let codeSystem = await fhirAxios.read("CodeSystem", req.params.id)
+  codeSystem = await translatorCodeSystem(codeSystem, "en", req.params.locale)
+  await fhirAxios.update(codeSystem)
+  incrementValueSetVersion(codeSystem.url)
+  return res.status(200).json({'success': true})
+}))
 
-router.get("/translateAllCodeSystem/:locale", async (req, res) => {
-  let locale = req.params.locale
+router.get("/translateAllCodeSystem/:locale", safely(async (req, res) => {
   let codeSystems = await fhirAxios.search("CodeSystem", {_count: 200})
-  for (let codeSystem of codeSystems.entry) {
-    let translatedCodeSystem = await translatorCodeSystem(codeSystem.resource, "en", locale)
-    await fhirAxios.update(translatedCodeSystem).then((results) => {
-      incrementValueSetVersion(translatedCodeSystem.url)
-      return res.status(200).json(results);
-    })
-    .catch((err) => {
-      return res.status(500).json(err);
-    })
+  let failed = 0
+  for (let codeSystem of codeSystems.entry || []) {
+    try {
+      let translated = await translatorCodeSystem(codeSystem.resource, "en", req.params.locale)
+      await fhirAxios.update(translated)
+      incrementValueSetVersion(translated.url)
+    } catch (err) {
+      failed++
+      logger.error(`CodeSystem/${codeSystem.resource.id} was not translated: ${err && err.message}`)
+    }
+  }
+  return res.status(failed ? 500 : 200).json({'success': !failed, failed})
+}))
 
-  }
-  return res.status(200).json({'success': true});
-})
+// Keeps only well-formed translations
+const cleanDesignations = (list) => (Array.isArray(list) ? list : [])
+  .filter((d) => d && typeof d.value === "string" && LOCALE.test(d.language))
+  .map((d) => {
+    const clean = { language: d.language, value: d.value }
+    if (d.use && typeof d.use.system === "string" && typeof d.use.code === "string") {
+      clean.use = { system: d.use.system, code: d.use.code }
+    }
+    return clean
+  })
 
-router.put("/updateCodeSystem",(req,res)=> {
-  if(req.user.resource && req.user.resource.id === 'ihris-user-loggedout') {
-    return res.status(401).json(outcomes.NOTLOGGEDIN);
+/**
+ * Copies the translations from what was sent into the stored code list.
+ * Nothing else is taken from the browser.
+ */
+const copyDesignations = (stored, sent) => {
+  const byCode = new Map((Array.isArray(sent) ? sent : [])
+    .filter((c) => c && typeof c.code === "string")
+    .map((c) => [c.code, c]))
+  for (const concept of stored || []) {
+    const match = byCode.get(concept.code)
+    if (!match) continue
+    if (match.designation !== undefined) {
+      concept.designation = cleanDesignations(match.designation)
+    }
+    copyDesignations(concept.concept, match.concept)
   }
-  let body = req.body
-  if (!body) {
-    return res.status(400).end();
-  }else {
-    fhirAxios.update(body).then((results) => {
-      incrementValueSetVersion(body.url)
-      return res.status(200).json(results);
-    })
-    .catch((err) => {
-      return res.status(500).json(err);
-    });
+}
+
+router.put("/updateCodeSystem", safely(async (req, res) => {
+  const body = req.body
+  if (!body || body.resourceType !== "CodeSystem" || typeof body.id !== "string" ||
+      !/^[A-Za-z0-9.-]{1,64}$/.test(body.id)) {
+    return res.status(400).json(outcomes.ERROR)
   }
-})
+  let stored
+  try {
+    stored = await fhirAxios.read("CodeSystem", body.id)
+  } catch (err) {
+    return res.status(404).json(outcomes.ERROR)
+  }
+  copyDesignations(stored.concept, body.concept)
+  const results = await fhirAxios.update(stored)
+  incrementValueSetVersion(stored.url)
+  return res.status(200).json(results)
+}))
 
 function translator(texts, translations, from, to, type) {
   return new Promise((resolve, reject) => {
