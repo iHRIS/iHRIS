@@ -48,6 +48,11 @@ module.exports = {
         target: 'http://localhost:3000/',
         logLevel: 'debug'
       },
+      // Trailing slash: "^/audit" would also send the page /auditevent to the backend.
+      '^/audit/': {
+        target: 'http://localhost:3000/',
+        logLevel: 'debug'
+      },
       '^/translator': {
         target: 'http://localhost:3000/',
         logLevel: 'debug'
