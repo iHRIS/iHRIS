@@ -48,9 +48,8 @@ const sendMail = async (email, subject, payload, template) => {
             subject: subject,
             html: compiledTemplate(payload),
         };
-        console.log("*******************************************************************************")
-        console.log("EMAIL", JSON.stringify(mailOptions,null,2))
-        console.log("*******************************************************************************")
+        // Never log the message itself: it can hold a password reset link
+        console.log(`Sending e-mail "${subject}" to ${email}`)
         return await transport.sendMail(mailOptions);
     } catch (error) {
         return error;

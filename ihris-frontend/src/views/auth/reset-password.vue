@@ -107,9 +107,13 @@ export default {
         let formData = new URLSearchParams();
         formData.append("newPassword", this.newPassword);
         formData.append("confirmPassword", this.confirmPassword);
-        const token = this.$route.query.token;
-        const userId = this.$route.query.userId;
-        fetch("auth/reset-password?token=" + token + "&userId=" + userId, {
+        // The e-mailed link carries these after "#", which the browser never
+        // sends to the server, so they do not end up in any log. Older links
+        // used "?"
+        const fromLink = new URLSearchParams((this.$route.hash || "").replace(/^#/, ""));
+        formData.append("token", fromLink.get("token") || this.$route.query.token || "");
+        formData.append("userId", fromLink.get("userId") || this.$route.query.userId || "");
+        fetch("auth/reset-password", {
           method: "POST",
           body: formData,
         })

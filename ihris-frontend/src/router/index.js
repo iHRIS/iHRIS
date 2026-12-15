@@ -201,7 +201,8 @@ router.beforeEach((to, from, next) => {
   store.state.route.from = from
   store.state.route.to = to
   if (store.state.user.obj.resource && store.state.user.obj.resource.id === 'ihris-user-loggedout') {
-    if (to.path !== '/') {
+    // The pages opened from the e-mailed password links work without login
+    if (to.path !== '/' && !['/reset-password', '/change-password'].includes(to.path)) {
       next({
         path: '/'
       })

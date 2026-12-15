@@ -164,7 +164,8 @@ export default {
               }
             }
             if (!this.$store.state.user.obj.resource || this.$store.state.user.obj.resource.id === 'ihris-user-loggedout') {
-              if (this.$route.path !== '/') {
+              // The pages opened from the e-mailed password links work without login
+              if (this.$route.path !== '/' && !['/reset-password', '/change-password'].includes(this.$route.path)) {
                 this.$router.push("/")
               }
             }

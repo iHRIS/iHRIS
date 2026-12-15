@@ -363,7 +363,7 @@ export default {
                 this.snackbar = true;
                 setTimeout(() => {
                   this.resetPasswordDialog = false
-                  this.$router.push("/");
+                  this.$router.push("/").catch(() => {}); // already there: not an error
                 }, 1000)
               } else {
                 this.message = data.message;
@@ -405,44 +405,21 @@ export default {
           body: formData
         }).then(response => {
           this.signingin = false
-          if (response.ok) {
-            response.json().then(data => {
-              console.log("data",data)
-              //this.dialog = false
-              this.snackbarRegister = true
-              this.message = this.$t("App.hardcoded-texts.Sign up successful! Please login to continue")
+          // The server answers the same whatever happened, and sends the
+          // link only by e-mail
+          response.json().then(data => {
+            this.snackbarRegister = true
+            this.message = data.message
+            if (response.ok) {
               setTimeout(() => {
                 this.dialog = false
-                this.$router.push("/");
-              }, 1000)
-
-            }).catch(err => {
-              this.signingin = false
-              this.snackbarRegister = true
-              this.message = err.message
-            })
-          } else {
-            if(response.status === 409) {
-              this.message = this.$t("App.hardcoded-texts.User already exists with this email address!")
-              this.snackbarRegister = true
-              this.signingin = false
+                this.$router.push("/").catch(() => {}); // already there: not an error
+              }, 4000)
             }
-            if(response.status === 404) {
-              this.message = this.$t("App.hardcoded-texts.No practitioner found with given information")
-              this.snackbarRegister = true
-              this.signingin = false
-            }
-            if(response.status === 402) {
-              this.message = this.$t("App.hardcoded-texts.Email does not match with registered practitioner email")
-              this.snackbarRegister = true
-              this.signingin = false
-            }
-            if(response.status === 403) {
-              this.message = this.$t("App.hardcoded-texts.No Email found for this practitioner. please add your email first!")
-              this.snackbarRegister = true
-              this.signingin = false
-            }
-          }
+          }).catch(() => {
+            this.snackbarRegister = true
+            this.message = this.$t("App.hardcoded-texts.Sign Up failed: ") + response.status
+          })
         }).catch(err => {
           this.signingin = false
           this.snackbarRegister = true

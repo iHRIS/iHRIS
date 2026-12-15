@@ -116,7 +116,10 @@ async function startUp() {
       }
     } else if (nconf.get('app:idp') === 'ihris') {
       const unauthenticatedRoutes = ['/', 'favicon.ico', '/flag_en.svg', '/config/app', '/auth', '/fhir/DocumentReference/page-home/$html', '/config/site', '/translator/getTranslatedLanguages'];
-      if (unauthenticatedRoutes.includes(req.path) || req.path.startsWith('/css') || req.path.startsWith('/js') || req.path.startsWith('/images') || req.path.startsWith('/translator/getLocale/')) {
+      // The pages opened from the e-mailed password links. They only return
+      // the web page; the password is set through /auth with the token
+      const linkPages = ['/reset-password', '/change-password'];
+      if (unauthenticatedRoutes.includes(req.path) || (req.method === 'GET' && linkPages.includes(req.path)) || req.path.startsWith('/css') || req.path.startsWith('/js') || req.path.startsWith('/images') || req.path.startsWith('/translator/getLocale/')) {
         return next();
       }
       if (!req.user && req.headers.authorization && req.headers.authorization.split(' ').length === 2) {
@@ -194,10 +197,12 @@ async function startUp() {
 
   // Recorded as AuditEvents. Logins are recorded in the auth routes
   const fhirAudit = require('./modules/fhir/fhirAudit');
-  const emailOf = (req) => req.body && (req.body.email || req.body.username);
-  const userFromQuery = (req) => req.query.userId && /^[A-Za-z0-9.-]{1,64}$/.test(req.query.userId) ? 'Person/' + req.query.userId : undefined;
-  app.post('/auth/signup', fhirAudit.recordResponse('signup', { email: emailOf }));
-  app.post('/auth/password-reset-request', fhirAudit.recordResponse('password-reset-request', { email: emailOf }));
+  // Sign-up and reset requests always answer the same, so routes/passportAuth.js
+  // records them itself with what really happened
+  const userFromQuery = (req) => {
+    const id = (req.body && req.body.userId) || req.query.userId;
+    return typeof id === 'string' && /^[A-Za-z0-9.-]{1,64}$/.test(id) ? 'Person/' + id : undefined;
+  };
   app.post('/auth/reset-password', fhirAudit.recordResponse('password-reset', { what: userFromQuery }));
   app.post('/auth/change-password', fhirAudit.recordResponse('password-change', { what: userFromQuery }));
   app.use('/taskAndRole', fhirAudit.recordResponse('role-change', {

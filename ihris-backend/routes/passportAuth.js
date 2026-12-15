@@ -8,6 +8,7 @@ const crypto = require('crypto')
 const fhirAxios = nconf.fhirAxios
 const fhirAudit = require('../modules/fhir/fhirAudit')
 const sendEmail = require('../modules/sendEmail')
+const rateLimit = require('../modules/rateLimit')
 const clientUrl = nconf.get('auth:CLIENT_URL')
 
 const passport = require('passport')
@@ -151,121 +152,120 @@ router.get('/google/callback',
     passport.authenticate('google', {failureRedirect: '/', successRedirect: '/'})
 )
 
+/*
+ * SECURITY - sign-up, password reset and setting a password with an e-mailed
+ * link. Anyone can call these without login. In December 2026 the secret link
+ * was also sent back in the reply, so knowing a user's e-mail was enough to
+ * take over the account. Please keep these rules:
+ *   - The link goes only by e-mail, never in the reply or the log. Its token
+ *     is after "#", which browsers do not send, so web server logs do not
+ *     record it either; the pages send it in the request body.
+ *   - Sign-up and reset give the same reply whatever happened, so they do not
+ *     tell who has an account or which staff details are right. The reason
+ *     goes to the log and the audit record only.
+ *   - Requests are limited per visitor address and per e-mail
+ *     (modules/rateLimit.js, settings auth:limits:...).
+ *   - A password set with a link must be 8 to 128 characters.
+ */
+const PASSWORD_EXT = "http://ihris.org/fhir/StructureDefinition/ihris-password"
+const FIRST_LOGIN_EXT = "http://ihris.org/fhir/StructureDefinition/ihris-first-time-login"
+const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/
+const DATE = /^\d{4}-\d{2}-\d{2}$/
+const ID = /^[A-Za-z0-9.-]{1,64}$/
+const TOKEN = /^[0-9a-f]{128}$/
+const resetLimit = rateLimit.create('reset', { perAddress: 5, minutes: 15, perEmail: 3, emailMinutes: 60 })
+const signupLimit = rateLimit.create('signup', { perAddress: 5, minutes: 15, perEmail: 3, emailMinutes: 60 })
+const linkLimit = rateLimit.create('link', { perAddress: 10, minutes: 15 })
+const SIGNUP_REPLY = { ok: true, message: "If your details match a staff record, we have sent an e-mail with a link to set your password." }
+const RESET_REPLY = { ok: true, message: "If an account with this e-mail exists, we have sent a link to reset the password." }
+const TOO_MANY = { ok: false, message: "Too many requests. Please try again later." }
+const BAD_LINK = { ok: false, message: "Invalid or expired password reset link" }
+
+const text = (value) => typeof value === 'string' ? value.trim() : ''
+const passwordExtOf = (resource) => (resource.extension || []).find((ext) => ext.url === PASSWORD_EXT)
+const partOf = (ext, url) => ext && (ext.extension || []).find((part) => part.url === url)
+const setPart = (ext, url, value) => {
+  let part = partOf(ext, url)
+  if (!part) {
+    part = { url }
+    ext.extension.push(part)
+  }
+  part.valueString = value
+}
+const emailOf = (resource) => ((resource.telecom || []).find((tel) => tel.system === 'email') || {}).value
+const tokenHash = (userId, token) => crypto.pbkdf2Sync(userId, token, 1000, 64, 'sha512').toString('hex')
+
+/** Sends an e-mail and logs, without its contents, when it fails. */
+const mail = (to, subject, payload, template) =>
+  sendEmail(to, subject, payload, template).then((result) => {
+    if (result instanceof Error) logger.error(`E-mail "${subject}" could not be sent: ${result.message}`)
+  }).catch((err) => logger.error(`E-mail "${subject}" could not be sent: ${err.message}`))
+
+/** Does the sign-up. Returns { user } or { reason } (for the log, not the reply). */
+const signup = async (email, employeeNumber, birthDate) => {
+  if (await user.lookupByEmail(email)) return { reason: "An account with this e-mail already exists" }
+  const found = await fhirAxios.search('Practitioner', {
+    "birthDate:exact": birthDate,
+    "employeeNumber:exact": employeeNumber
+  })
+  const matches = ((found && found.entry) || []).map((entry) => entry.resource).filter(Boolean)
+  if (matches.length === 0) return { reason: "No staff record with this employee number and birth date" }
+  if (matches.length > 1) return { reason: "More than one staff record matches" }
+  const practitioner = matches[0]
+  const onRecord = emailOf(practitioner)
+  if (!onRecord) return { reason: "The staff record has no e-mail" }
+  if (onRecord.trim().toLowerCase() !== email.toLowerCase()) return { reason: "The e-mail does not match the staff record" }
+
+  const userId = uuidv4()
+  const name = (practitioner.name && practitioner.name[0]) || {}
+  const fullName = name.text || [name.family, (name.given || [])[0]].filter(Boolean).join(" ") || email
+  const resetToken = crypto.randomBytes(64).toString('hex')
+  const person = {
+    resourceType: "Person",
+    id: userId,
+    meta: { profile: ["http://ihris.org/fhir/StructureDefinition/ihris-person-user"] },
+    name: [{ use: "official", text: fullName }],
+    telecom: [{ system: "email", value: email }],
+    extension: [
+      { url: "http://ihris.org/fhir/StructureDefinition/ihris-assign-role", valueReference: { reference: "Basic/ihris-role-self" } },
+      { url: "http://ihris.org/fhir/StructureDefinition/ihris-user-practitioner", valueReference: { reference: "Practitioner/" + practitioner.id } },
+      { url: FIRST_LOGIN_EXT, valueBoolean: true },
+      // A random password nobody knows; the user sets their own with the link
+      hashPassword(uuidv4(), userId, resetToken)
+    ]
+  }
+  await fhirAxios.create({
+    resourceType: "Bundle",
+    type: "transaction",
+    entry: [{ resource: person, request: { method: "PUT", url: `Person/${userId}` } }]
+  })
+  await mail(email, `New Account for ${fullName}!`, {
+    name: fullName,
+    link: `${clientUrl}/change-password#token=${resetToken}&userId=${userId}`
+  }, "../emailTemplate/createAccount.handlebars")
+  return { user: `Person/${userId}` }
+}
+
 router.post("/signup", (req, res) => {
-  user
-      .lookupByEmail(req.body.username)
-      .then(async (userObj) => {
-        if (userObj) {
-          return res.status(409).send("User already exists");
-        } else {
-          fhirAxios.search('Practitioner', {
-            "birthDate:exact" : req.body.birthDate,
-            "employeeNumber:exact": req.body.employeeNumber
-          }).then((usersRes) => {
-            if (!usersRes.entry || (usersRes.entry && usersRes.entry.length === 0)) {
-              res.status(404).json({ok: false, name: req.body.name})
-            } else {
-              let userEmail = usersRes.entry[0].resource.telecom.find((x) => x.system === "email")
-              if (userEmail && userEmail.value) {
-                if (userEmail.value.toLowerCase() !== req.body.username.toLowerCase()) {
-                  res.status(402).send("Email does not match");
-                } else {
-                  let userId = uuidv4()
-                  let givenName = usersRes.entry[0].resource.name[0].given[0]
-                  let familyName = usersRes.entry[0].resource.name[0].family
-                  let fullName = familyName + " " + givenName
-                  const entryTemplate = {
-                    resource: {
-                      "resourceType": "Person",
-                      "id": "ihris-user-",
-                      "meta": {
-                        "profile": ["http://ihris.org/fhir/StructureDefinition/ihris-person-user"]
-                      },
-                      "extension": [{
-                        "url": "http://ihris.org/fhir/StructureDefinition/ihris-assign-role",
-                        "valueReference": {
-                          "reference": "Basic/ihris-role-self"
-                        }
-                      }, {
-                        "url": "http://ihris.org/fhir/StructureDefinition/ihris-user-practitioner",
-                        "valueReference": {
-                          "reference": "Practitioner/"
-                        }
-                      }, {
-                        "url": "http://ihris.org/fhir/StructureDefinition/ihris-first-time-login",
-                        "valueBoolean": true
-                      }
-                      ],
-                      "name": [{
-                        "use": "official",
-                        "text": ""
-                      }],
-                      "telecom": [{
-                        "system": "email",
-                        "value": ""
-                      }]
-                    },
-                    request: {
-                      method: "PUT",
-                      url: "Person/ihris-user-"
-                    }
-                  }
-                  let entry = JSON.parse(JSON.stringify(entryTemplate))
-                  entry.resource.telecom[0].value = req.body.username
-                  entry.resource.extension[1].valueReference.reference += usersRes.entry[0].resource.id
-                  entry.resource.name[0].text = fullName
-                  let password = uuidv4()
-                  let resetToken = crypto.randomBytes(64).toString('hex')
-                  let passwordExtension = hashPassword(password, userId, resetToken)
-                  entry.resource.extension.push(passwordExtension)
-                  let user = {
-                    resourceType: "Person",
-                    meta: {
-                      profile: ["http://ihris.org/fhir/StructureDefinition/ihris-person-user"]
-                    },
-                    name: [{
-                      "use": "official",
-                      "text": fullName
-                    }],
-                    telecom: [{
-                      "system": "email",
-                      "value": req.body.username
-                    }],
-                    extension: entry.resource.extension,
-                  }
-                  let bundle = {
-                    resourceType: "Bundle",
-                    type: "transaction",
-                    entry: [],
-                  };
-                  bundle.entry.push({
-                    resource: user,
-                    request: {
-                      method: "PUT",
-                      url: `Person/${userId}`
-                    }
-                  })
-                  let email = req.body.username;
-                  let subject = `New Account for ${fullName}!`
-                  const link = `${clientUrl}/change-password?token=${resetToken}&userId=${userId}`;
-                  fhirAxios.create(bundle).then((response) => {
-                    res.status(200).json({ok: true, name: fullName,link:link})
-                    sendEmail(email, subject, {
-                      name: fullName,
-                      link: link
-                    }, "../emailTemplate/createAccount.handlebars").then(res => console.log(JSON.stringify(res,null,2)))
-                  }).catch((err) => {
-                    console.log("ERROR", err)
-                    logger.error(err)
-                  })
-                }
-              } else {
-                return res.status(403).send("Register your email in first");
-              }
-            }
-          })
-        }
-      })
+  const email = text(req.body.username)
+  const employeeNumber = text(req.body.employeeNumber)
+  const birthDate = text(req.body.birthDate)
+  if (!EMAIL.test(email) || !employeeNumber || employeeNumber.length > 64 || !DATE.test(birthDate)) {
+    return res.status(400).json({ ok: false, message: "Please give your e-mail, employee number and birth date." })
+  }
+  if (signupLimit.tooMany('address', req.ip) || signupLimit.tooMany('email', email)) {
+    fhirAudit.record(req, { code: 'signup', success: false, error: "Too many requests", email })
+    return res.status(429).json(TOO_MANY)
+  }
+  // Answer first, so the time taken does not tell what happened either
+  res.status(200).json(SIGNUP_REPLY)
+  signup(email, employeeNumber, birthDate).then((result) => {
+    if (result.reason) logger.info(`Sign-up not done: ${result.reason}`)
+    fhirAudit.record(req, { code: 'signup', what: result.user, success: !result.reason, error: result.reason, email })
+  }).catch((err) => {
+    logger.error(`Sign-up failed: ${err.message}`)
+    fhirAudit.record(req, { code: 'signup', success: false, error: "Error", email })
+  })
 })
 
 router.post("/login", passport.authenticate('local', {}), (req, res) => {
@@ -289,229 +289,110 @@ router.post("/login", passport.authenticate('local', {}), (req, res) => {
   res.status(200).json({ ok: true, user: req.user })
 })
 
-router.post("/password-reset-request", async (req, res) => {
-  let resetEmail = req.body.email
+/** Does the reset request. Returns { user } or { user, reason } (for the log). */
+const resetRequest = async (email) => {
+  const userObj = await user.lookupByEmail(email)
+  if (!userObj) return { reason: "No account with this e-mail" }
+  const resource = userObj.resource
+  const who = "Person/" + resource.id
+  if (resource.active === false) return { user: who, reason: "The account is deactivated" }
+  const ext = passwordExtOf(resource)
+  if (!ext || !Array.isArray(ext.extension)) return { user: who, reason: "The account has no password" }
+  const resetToken = crypto.randomBytes(64).toString('hex')
+  setPart(ext, "resetPasswordToken", tokenHash(resource.id, resetToken))
+  setPart(ext, "resetPasswordExpiry", new Date(Date.now() + (60 * 60 * 1000)).toISOString())
+  const saved = await userObj.update()
+  const name = (saved && saved.name && saved.name[0] && saved.name[0].text) || email
+  await mail(emailOf(resource) || email, "Password Reset Request", {
+    name,
+    link: `${clientUrl}/reset-password#token=${resetToken}&userId=${resource.id}`
+  }, "../emailTemplate/passwordReset.handlebars")
+  return { user: who }
+}
 
-  if (resetEmail === undefined) {
-    logger.error("No email provided.")
-    return res.status(400).send();
+router.post("/password-reset-request", (req, res) => {
+  const email = text(req.body.email)
+  if (!EMAIL.test(email)) {
+    return res.status(400).json({ ok: false, message: "Please give a valid e-mail address." })
   }
+  if (resetLimit.tooMany('address', req.ip) || resetLimit.tooMany('email', email)) {
+    fhirAudit.record(req, { code: 'password-reset-request', success: false, error: "Too many requests", email })
+    return res.status(429).json(TOO_MANY)
+  }
+  // Answer first, so the time taken does not tell whether the account exists
+  res.status(200).json(RESET_REPLY)
+  resetRequest(email).then((result) => {
+    if (result.reason) logger.info(`Password reset not sent: ${result.reason}`)
+    fhirAudit.record(req, { code: 'password-reset-request', what: result.user, success: !result.reason, error: result.reason, email })
+  }).catch((err) => {
+    logger.error(`Password reset request failed: ${err.message}`)
+    fhirAudit.record(req, { code: 'password-reset-request', success: false, error: "Error", email })
+  })
+})
 
+/**
+ * Sets a new password with the link from an e-mail: /reset-password after a
+ * reset request, /change-password after sign-up (first login only).
+ */
+const setPasswordWithLink = (firstTime) => async (req, res) => {
+  if (linkLimit.tooMany('address', req.ip)) return res.status(429).json(TOO_MANY)
+  // In the body; links e-mailed before December 2026 put them in the address
+  const token = text(req.body.token || req.query.token)
+  const userId = text(req.body.userId || req.query.userId)
+  const newPassword = req.body.newPassword
+  if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+    return res.status(400).json({ ok: false, message: "The new password must be 8 to 128 characters." })
+  }
+  if (newPassword !== req.body.confirmPassword) {
+    return res.status(400).json({ ok: false, message: "New password and confirm password do not match" })
+  }
+  if (!TOKEN.test(token) || !ID.test(userId)) return res.status(400).json(BAD_LINK)
+  let userObj
   try {
-    user.lookupByEmail(resetEmail.toString()).then((userObj) => {
-      if (userObj) {
-        let resetToken = crypto.randomBytes(64).toString('hex')
-        let hash = crypto.pbkdf2Sync(userObj.resource.id, resetToken, 1000, 64, 'sha512').toString('hex')
-        if(userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordToken") === undefined){
-          userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.push({
-            "url": "resetPasswordToken",
-            "valueString": ""
-          })
-        }
-        if(userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordExpiry") === undefined){
-          userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.push({
-            "url": "resetPasswordExpiry",
-            "valueString": ""
-          })
-        }
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordToken").valueString = hash
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordExpiry").valueString = new Date(Date.now() + (60 * 60 * 1000))
-        userObj.update().then((response) => {
-          let link = `${clientUrl}/reset-password?token=${resetToken}&userId=${userObj.resource.id}`;
-          let name = response.name[0].text;
-          let email = response.telecom[0].value;
-          let subject = "Password Reset Request";
-
-          res.status(200).json({
-            "ok": true,
-            "message": "Password reset request sent successfully",
-            "link": link
-          })
-
-          sendEmail(email, subject, {
-            name: name,
-            link: link
-          }, "../emailTemplate/passwordReset.handlebars").then(res => console.log(res))
-
-        }).catch((err) => {
-          logger.error(err.message)
-          res.status(500).json({
-            "ok": false,
-            "message": "Failed to update user object"
-          })
-        })
-      } else {
-        res.status(500).json({
-          "ok": false,
-          "message": "No Account found with this email or your account is deactivated"
-        })
-      }
-    }).catch((err) => {
-      logger.error(err.message)
-      res.status(500).json({
-        "ok": false,
-        "message": "Failed to lookup user object"
-      })
-
-    });
+    userObj = await user.find(userId)
   } catch (err) {
-    logger.error(err.message)
-    return res.status(500).send();
-
+    return res.status(400).json(BAD_LINK)
   }
+  const resource = userObj.resource
+  const ext = passwordExtOf(resource)
+  const stored = partOf(ext, "resetPasswordToken")
+  const expiry = partOf(ext, "resetPasswordExpiry")
+  const firstLogin = (resource.extension || []).find((e) => e.url === FIRST_LOGIN_EXT)
+  const given = Buffer.from(tokenHash(userId, token), 'hex')
+  const known = Buffer.from(String((stored && stored.valueString) || ''), 'hex')
+  if (
+    known.length !== given.length || !crypto.timingSafeEqual(known, given) ||
+    !expiry || !(new Date(expiry.valueString) > new Date()) ||
+    resource.active === false ||
+    (firstTime && !(firstLogin && firstLogin.valueBoolean === true))
+  ) {
+    logger.error(`Password set with an invalid or expired link for Person/${userId}`)
+    return res.status(400).json(BAD_LINK)
+  }
+  const salt = crypto.randomBytes(16).toString('hex')
+  setPart(ext, "password", crypto.pbkdf2Sync(newPassword, salt, 1000, 64, 'sha512').toString('hex'))
+  setPart(ext, "salt", salt)
+  // The link works once
+  setPart(ext, "resetPasswordToken", "")
+  setPart(ext, "resetPasswordExpiry", "")
+  if (firstTime) firstLogin.valueBoolean = false
+  const saved = await userObj.update()
+  res.status(200).json({ ok: true, message: firstTime ? "Password changed successfully" : "Password reset successfully" })
+  const name = (saved && saved.name && saved.name[0] && saved.name[0].text) || ""
+  if (emailOf(resource)) {
+    mail(emailOf(resource), firstTime ? "Password Changed Successfully" : "Password Reset Successfully", { name },
+      firstTime ? "../emailTemplate/changePassword.handlebars" : "../emailTemplate/resetPassword.handlebars")
+  }
+}
 
-
+// An error here would otherwise stop iHRIS or send its details to the browser
+const safely = (handler) => (req, res) => Promise.resolve(handler(req, res)).catch((err) => {
+  logger.error(`${req.path} failed: ${err.message}`)
+  if (!res.headersSent) res.status(500).json({ ok: false, message: "Something went wrong. Please try again." })
 })
 
-router.post("/reset-password", async (req, res) => {
-  let token = req.query.token;
-  let userId = req.query.userId
-  let newPassword = req.body.newPassword;
-  let confirmPassword = req.body.confirmPassword;
-  user.find(userId).then((userObj) => {
-    let resetPasswordToken = userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordToken").valueString
-    let resetPasswordExpiry = userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordExpiry").valueString
-
-    if (!resetPasswordToken) {
-      logger.error("Invalid or expired password reset token")
-      return res.status(400).json({ok: false, message: "Invalid or expired password reset token"})
-    }
-
-    if (newPassword !== confirmPassword) {
-      logger.error("New password and confirm password do not match")
-      return res.status(400).json({ok: false, message: "New password and confirm password do not match"})
-    }
-    let hashedToken = crypto.pbkdf2Sync(userId, token, 1000, 64, 'sha512').toString('hex')
-    if (hashedToken === resetPasswordToken) {
-      if (new Date(resetPasswordExpiry) < new Date()) {
-        logger.error("Invalid or expired password reset token")
-        return res.status(400).json({
-          "ok": false,
-          "message": "Invalid or expired password reset token"
-        });
-      } else {
-        let newPasswordSalt = crypto.randomBytes(16).toString('hex')
-        let newHashedPassword = crypto.pbkdf2Sync(newPassword, newPasswordSalt, 1000, 64, 'sha512').toString('hex')
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "password").valueString = newHashedPassword
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "salt").valueString = newPasswordSalt
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordToken").valueString = ""
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordExpiry").valueString = ""
-
-        userObj.update().then((resp) => {
-          let name = resp.name[0].text;
-          let email = resp.telecom[0].value;
-          let subject = "Password Reset Successfully"
-
-          res.status(200).json({
-            "ok": true,
-            "message": "Password reset successfully"
-          });
-
-          sendEmail(email, subject, {
-            name: name,
-          }, "../emailTemplate/resetPassword.handlebars")
-
-        }).catch((err) => {
-          logger.error(err.message)
-          return res.status(500).json({
-            "ok": false,
-            "message": "Failed to update user object" + err.message
-          });
-        })
-      }
-    } else {
-      logger.error("Invalid or expired password reset token")
-      return res.status(400).json({
-        "ok": false,
-        "message": "Invalid or expired password reset token"
-      });
-    }
-    // hash the new password
-
-  }).catch((err) => {
-    logger.error(err.message)
-    return res.status(500).json({
-      "ok": false,
-      "message": "Failed to lookup user object" + err.message
-    });
-  })
-})
-
-router.post("/change-password", async (req, res) => {
-  let token = req.query.token;
-  let userId = req.query.userId
-  let newPassword = req.body.newPassword;
-  let confirmPassword = req.body.confirmPassword;
-  user.find(userId).then((userObj) => {
-    let resetPasswordToken = userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordToken").valueString
-    let resetPasswordExpiry = userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordExpiry").valueString
-    let isFirstTime = userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-first-time-login").valueBoolean
-    if (!resetPasswordToken) {
-      logger.error("Invalid or expired password reset token")
-      return res.status(400).json({ok: false, message: "Invalid or expired password reset token"})
-    }
-
-    if (newPassword !== confirmPassword) {
-      logger.error("New password and confirm password do not match")
-      return res.status(400).json({ok: false, message: "New password and confirm password do not match"})
-    }
-    let hashedToken = crypto.pbkdf2Sync(userId, token, 1000, 64, 'sha512').toString('hex')
-    if (hashedToken === resetPasswordToken && isFirstTime) {
-      if (new Date(resetPasswordExpiry) < new Date()) {
-        logger.error("Invalid or expired password reset token")
-        return res.status(400).json({
-          "ok": false,
-          "message": "Invalid or expired password reset token"
-        });
-      } else {
-        let newPasswordSalt = crypto.randomBytes(16).toString('hex')
-        let newHashedPassword = crypto.pbkdf2Sync(newPassword, newPasswordSalt, 1000, 64, 'sha512').toString('hex')
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "password").valueString = newHashedPassword
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "salt").valueString = newPasswordSalt
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordToken").valueString = ""
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password").extension.find(ext => ext.url === "resetPasswordExpiry").valueString = ""
-        userObj.resource.extension.find(ext => ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-first-time-login").valueBoolean = false
-
-        userObj.update().then((resp) => {
-          let email = resp.telecom[0].value;
-          let subject = "Password Changed Successfully";
-          let name = resp.name[0].text;
-
-          sendEmail(email, subject, {
-            name:name
-          }, "../emailTemplate/changePassword.handlebars")
-
-          return res.status(200).json({
-            "ok": true,
-            "message": "Password changed successfully"
-          });
-
-        }).catch((err) => {
-          logger.error(err.message)
-          return res.status(500).json({
-            "ok": false,
-            "message": "Failed to update user object" + err.message
-          });
-        })
-      }
-    } else {
-      logger.error("Invalid or expired password reset token")
-      return res.status(400).json({
-        "ok": false,
-        "message": "Invalid or expired password reset token"
-      });
-    }
-    // hash the new password
-
-  }).catch((err) => {
-    logger.error(err.message)
-    return res.status(500).json({
-      "ok": false,
-      "message": "Failed to lookup user object" + err.message
-    });
-  })
-})
-
+router.post("/reset-password", safely(setPasswordWithLink(false)))
+router.post("/change-password", safely(setPasswordWithLink(true)))
 
 router.post('/token', (req, res) => {
   // For API Access only
