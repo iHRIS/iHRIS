@@ -296,6 +296,20 @@ Title:           "iHRIS Task To Translate iHRIS"
 * extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#special
 * extension[attributes][0].extension[instance].valueId = "translator"
 
+// Lets a user create and change roles and tasks with the Task and Role app
+// (/taskAndRole). Administrators already can. Whoever has it can give any
+// role any task, including full administrator rights, so give it only to
+// people trusted as administrators.
+Instance:        ihris-task-roles
+InstanceOf:      IhrisTask
+Usage:           #example
+Title:           "iHRIS Task To Manage Roles and Tasks"
+* code = IhrisResourceCodeSystem#task
+* extension[name].valueString = "roles"
+* extension[attributes][0].extension[permission].valueCode = IhrisTaskPermissionCodeSystem#special
+* extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#special
+* extension[attributes][0].extension[instance].valueId = "roles"
+
 // Lets a user read the audit records in the audit viewer (/audit).
 // Administrators already can. Opening a record also needs read access to it
 Instance:        ihris-task-audit
