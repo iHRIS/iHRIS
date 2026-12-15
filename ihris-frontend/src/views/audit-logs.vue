@@ -482,7 +482,7 @@ export default {
       if (["delete"].includes(action)) return "red darken-1"
       if (["create", "signup"].includes(action)) return "green darken-1"
       if (["update", "patch", "translation"].includes(action)) return "blue darken-1"
-      if (["role-change", "password-reset", "password-change", "password-reset-request", "token"].includes(action)) return "deep-purple"
+      if (["role-change", "password-reset", "password-change", "password-reset-request", "token", "app-install", "app-uninstall"].includes(action)) return "deep-purple"
       if (["110122", "110123"].includes(action)) return "blue-grey"
       if (["export", "report"].includes(action)) return "orange darken-2"
       return "grey"

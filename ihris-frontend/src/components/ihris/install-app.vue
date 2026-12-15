@@ -63,8 +63,10 @@ export default {
         this.$store.state.message.type = "success"
         this.$store.state.message.text = "App Installed Successfully"
       }).catch((err) => {
-        if(err.response && err.response.data) {
-          this.$store.state.message.text = err.response.data
+        if(err.response && err.response.data && err.response.data.message) {
+          this.$store.state.message.text = err.response.data.message
+        } else if(err.response && (err.response.status === 401 || err.response.status === 403)) {
+          this.$store.state.message.text = "You are not allowed to install apps"
         } else {
           this.$store.state.message.text = "OOps, something went wrong, App Failed to Install"
         }

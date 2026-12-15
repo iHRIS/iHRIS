@@ -85,7 +85,9 @@ async function startUp() {
 
   const isLoggedIn = (req, res, next) => {
     if (nconf.get('app:idp') === 'keycloak') {
-      const unauthenticatedRoutes = ['/config/app', '/apps/install', '/translator/getTranslatedLanguages', '/translator/getLocale/en'];
+      // SECURITY: never add /apps/install here. Anyone could then install an app
+      // that runs in every user's browser. See routes/apps.js
+      const unauthenticatedRoutes = ['/config/app', '/translator/getTranslatedLanguages', '/translator/getLocale/en'];
       if (unauthenticatedRoutes.includes(req.path)) {
         return next();
       }

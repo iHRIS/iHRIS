@@ -62,13 +62,21 @@ export default {
     },
     uninstall(app) {
       this.loadingApps = true
-      fetch("/apps/uninstall/" + app.app_short_name, {method: 'DELETE'}).then((response) => {
-        response.json().then(() => {
+      fetch("/apps/uninstall/" + encodeURIComponent(app.app_short_name), {method: 'DELETE'}).then((response) => {
+        response.json().then((data) => {
+          if(!response.ok) {
+            this.loadingApps = false
+            this.$store.state.message.text = (data && data.message) || "You are not allowed to uninstall apps"
+            this.$store.state.message.active = true
+            this.$store.state.message.type = "red accent-2"
+            return
+          }
           this.getApps()
           this.$store.state.message.active = true
           this.$store.state.message.type = "success"
           this.$store.state.message.text = "App Uninstalled Successfully"
         }).catch(() => {
+          this.loadingApps = false
           this.$store.state.message.text = "OOps, something went wrong, App Failed to uninstall"
           this.$store.state.message.active = true
           this.$store.state.message.type = "red accent-2"

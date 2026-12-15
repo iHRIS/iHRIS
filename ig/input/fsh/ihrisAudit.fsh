@@ -87,3 +87,5 @@ Description:    "Actions recorded in iHRIS AuditEvents, besides create, update a
 * #translation             "Translation change"      "A text or code list translation was changed, or the translator was refused."
 * #export                  "Report export"           "A report was exported."
 * #report                  "Report access"           "Opening a report was refused or failed."
+* #app-install             "App install"             "An iHRIS App was installed or replaced, or installing was refused."
+* #app-uninstall           "App removal"             "An iHRIS App was removed, or removing was refused."

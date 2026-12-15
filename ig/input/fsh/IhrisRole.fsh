@@ -322,6 +322,19 @@ Title:           "iHRIS Task To Read Audit Records"
 * extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#special
 * extension[attributes][0].extension[instance].valueId = "audit"
 
+// Lets a user install and remove iHRIS Apps (/apps). An installed app runs in
+// every user's browser with their login, so give it only to people you would
+// make administrators. Administrators already can
+Instance:        ihris-task-apps
+InstanceOf:      IhrisTask
+Usage:           #example
+Title:           "iHRIS Task To Install And Remove Apps"
+* code = IhrisResourceCodeSystem#task
+* extension[name].valueString = "apps"
+* extension[attributes][0].extension[permission].valueCode = IhrisTaskPermissionCodeSystem#special
+* extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#special
+* extension[attributes][0].extension[instance].valueId = "apps"
+
 Instance:        ihris-task-navigation-password
 InstanceOf:      IhrisTask
 Usage:           #example

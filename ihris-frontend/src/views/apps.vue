@@ -5,7 +5,7 @@
         <v-card-title primary-title>
           {{apps.length}} {{ $t(`App.hardcoded-texts.Installed Apps`) }}
           <v-spacer></v-spacer>
-          <v-tooltip top v-if="apps.length > 0 && $utils.hasTask('can-uninstall-apps')">
+          <v-tooltip top v-if="apps.length > 0 && $utils.hasTask('apps')">
             <template v-slot:activator="{ on, attrs }">
               <v-btn 
                 icon 
@@ -20,7 +20,7 @@
             </template>
             <span>{{ $t(`App.hardcoded-texts.Uninstall Apps`) }}</span>
           </v-tooltip>
-          <v-tooltip top>
+          <v-tooltip top v-if="$utils.hasTask('apps')">
             <template v-slot:activator="{ on, attrs }">
               <v-btn 
                 icon 

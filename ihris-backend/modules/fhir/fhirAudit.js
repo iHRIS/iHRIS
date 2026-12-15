@@ -58,6 +58,8 @@ const CODES = {
   translation: { system: ACTIONS, display: "Translation change", action: "U" },
   export: { system: ACTIONS, display: "Report export", action: "R" },
   report: { system: ACTIONS, display: "Report access", action: "R" },
+  "app-install": { system: ACTIONS, display: "App install", action: "C" },
+  "app-uninstall": { system: ACTIONS, display: "App removal", action: "D" },
 }
 
 // The FHIR server refuses empty strings, objects and arrays
