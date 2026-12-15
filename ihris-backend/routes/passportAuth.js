@@ -3,7 +3,7 @@ const router = express.Router()
 const nconf = require('../modules/config')
 const user = require('../modules/user')
 const winston = require('winston')
-const jwt = require('jsonwebtoken');
+const tokenAuth = require('../modules/tokenAuth')
 const crypto = require('crypto')
 const fhirAxios = nconf.fhirAxios
 const fhirAudit = require('../modules/fhir/fhirAudit')
@@ -269,23 +269,8 @@ router.post("/signup", (req, res) => {
 })
 
 router.post("/login", passport.authenticate('local', {}), (req, res) => {
-  let passwd = req.user.resource.extension.find((ext) => {
-    return ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password"
-  })
-  if(passwd) {
-    let passwdExt = passwd.extension.findIndex((ext) => {
-      return ext.url === 'password'
-    })
-    if(passwdExt != -1) {
-      passwd.extension.splice(passwdExt, 1)
-    }
-    let saltExt = passwd.extension.findIndex((ext) => {
-      return ext.url === 'salt'
-    })
-    if(saltExt != -1) {
-      passwd.extension.splice(saltExt, 1)
-    }
-  }
+  // In place: this copy is also what the session (Redis) keeps
+  tokenAuth.removePasswordData(req.user)
   res.status(200).json({ ok: true, user: req.user })
 })
 
@@ -394,41 +379,59 @@ const safely = (handler) => (req, res) => Promise.resolve(handler(req, res)).cat
 router.post("/reset-password", safely(setPasswordWithLink(false)))
 router.post("/change-password", safely(setPasswordWithLink(true)))
 
+/*
+ * API token: POST /auth/token with { email, password }.
+ *
+ * SECURITY: the token holds only the user ID and a fingerprint of the
+ * password (see modules/tokenAuth.js). Never put the user, roles or tasks back
+ * in it: a token with the user inside cannot be stopped when the account is
+ * deactivated, and anyone who knows the secret can write their own.
+ */
+const tokenLimit = rateLimit.create('token', { perAddress: 20, minutes: 15, perEmail: 10, emailMinutes: 15 })
+const NO_TOKEN = { ok: false, message: "Wrong e-mail or password, or the account is not active." }
+
 router.post('/token', (req, res) => {
-  // For API Access only
-  logger.info('Generating token');
-  const secret = nconf.get('auth:secret');
-  const tokenDuration = nconf.get('auth:tokenDuration');
-  const {email, password} = req.body;
-
+  const unavailable = tokenAuth.unavailable()
+  if (unavailable) {
+    logger.warn(`API token refused: ${unavailable}`)
+    return res.status(404).json({ ok: false, message: "API tokens are turned off." })
+  }
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim() : ''
+  const password = typeof req.body?.password === 'string' ? req.body.password : ''
+  if (!email || !password || email.length > 254 || password.length > 1024) {
+    return res.status(400).json({ ok: false, message: "E-mail and password are required." })
+  }
+  if (tokenLimit.tooMany('address', req.ip) || tokenLimit.tooMany('email', email)) {
+    fhirAudit.login({}, req.ip, false, email, 'API token (too many requests)')
+    return res.status(429).json(TOO_MANY)
+  }
   user.lookupByEmail(email).then((userObj) => {
+    let reason
     if (!userObj) {
-      winston.error('User not found');
-      fhirAudit.login(userObj, req.ip, false, email, 'API token');
-      return res.status(401).send();
+      // Same work as a real check, so the time taken does not tell
+      user.hashPassword(password, 'no-account')
+      reason = 'no account'
+    } else if (!userObj.checkPassword(password)) {
+      reason = 'wrong password'
+    } else if (userObj.resource.active === false) {
+      reason = 'account not active'
     }
-    if (userObj.checkPassword(password)) {
-      fhirAudit.login(userObj, req.ip, true, email, 'API token');
-      const token = jwt.sign({user: userObj}, secret, {expiresIn: tokenDuration});
-      res.status(200).json({access_token: token});
-    } else {
-      winston.error('Invalid password');
-      fhirAudit.login(userObj, req.ip, false, email, 'API token');
-      return res.status(401).send();
+    if (reason) {
+      fhirAudit.login(userObj || {}, req.ip, false, email, `API token (${reason})`)
+      return res.status(401).json(NO_TOKEN)
     }
+    fhirAudit.login(userObj, req.ip, true, email, 'API token')
+    res.status(200).json(tokenAuth.issue(userObj))
   }).catch((err) => {
-    fhirAudit.login({}, req.ip, false, email, 'API token');
-    return res.status(500).send();
-  });
-});
+    logger.error('API token failed: ' + err.message)
+    fhirAudit.login({}, req.ip, false, email, 'API token (error)')
+    if (!res.headersSent) res.status(500).json({ ok: false, message: "Error" })
+  })
+})
 
-router.get('/test',
-    (req, res) => {
-      if (!req.user.accesses) req.user.accesses = 0
-      req.user.accesses++
-      res.status(200).json({user: req.user})
-    }
-)
+router.get('/test', (req, res) => {
+  res.status(200).json({ user: tokenAuth.withoutPasswordData(req.user) })
+})
 
 function hashPassword(password1, userId, resetToken) {
   const password = password1.toString().trim()

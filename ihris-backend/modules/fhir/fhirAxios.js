@@ -29,7 +29,24 @@ class InvalidRequestError extends Error {
   }
 }
 
+// Told after every successful save or delete, e.g. so modules/tokenAuth.js can
+// forget a cached account when it, a role or a task changes. A listener must
+// not throw; if it does, the error is logged and ignored.
+const changeListeners = []
+const changed = ( change ) => {
+  for ( const listener of changeListeners ) {
+    try {
+      listener( change )
+    } catch ( err ) {
+      console.error( "fhirAxios change listener failed: " + err.message )
+    }
+  }
+}
+
 const fhirAxios = {
+  onChange: ( listener ) => {
+    changeListeners.push( listener )
+  },
   options: { base: undefined, username: undefined, password: undefined },
   baseUrl: undefined,
   configured: false,
@@ -129,6 +146,7 @@ const fhirAxios = {
 
       let auth = fhirAxios.__getAuth()
       axios.post( url.href, resource, { auth: auth } ).then ( (response) => {
+        changed( { resource } )
         resolve( response.data )
       } ).catch( (err) => {
         reject( err )
@@ -149,6 +167,7 @@ const fhirAxios = {
 
       let auth = fhirAxios.__getAuth()
       axios.delete( url.href, { auth: auth } ).then ( (response) => {
+        changed( { deleted: { type: resource, id } } )
         resolve( response.data )
       } ).catch( (err) => {
         reject( err )
@@ -169,6 +188,7 @@ const fhirAxios = {
 
       let auth = fhirAxios.__getAuth()
       axios.put( url.href, resource, { auth: auth } ).then ( (response) => {
+        changed( { resource } )
         resolve( response.data )
       } ).catch( (err) => {
         reject( err )

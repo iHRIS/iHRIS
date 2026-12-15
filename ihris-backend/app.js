@@ -5,7 +5,7 @@ const session = require('express-session');
 const path = require('path');
 const crypto = require('crypto');
 const cookieParser = require('cookie-parser');
-const jwt = require('jsonwebtoken');
+const tokenAuth = require('./modules/tokenAuth');
 const morgan = require('morgan');
 const winston = require('winston');
 const fs = require('fs');
@@ -122,24 +122,26 @@ async function startUp() {
       if (unauthenticatedRoutes.includes(req.path) || (req.method === 'GET' && linkPages.includes(req.path)) || req.path.startsWith('/css') || req.path.startsWith('/js') || req.path.startsWith('/images') || req.path.startsWith('/translator/getLocale/')) {
         return next();
       }
-      if (!req.user && req.headers.authorization && req.headers.authorization.split(' ').length === 2) {
-        // Only for API Access when using ihris as IDP
-        const token = req.headers.authorization.split(' ')[1];
-        let decoded;
-        jwt.verify(token, nconf.get('auth:secret'), (err, dec) => {
-          if (!err) {
-            decoded = dec;
-          }
-        });
-        if (decoded && decoded.user) {
-          req.user = user.restoreUser(decoded.user);
-        }
-      }
-      if (!req.user || req.user?.resource?.id === 'ihris-user-loggedout') {
+      const refuse = () => {
         res.setHeader('Access-Control-Allow-Origin', "*");
         res.set('Access-Control-Allow-Credentials', true);
         return res.status(401).json(outcomes.NOTLOGGEDIN);
+      };
+      const loggedOut = !req.user || req.user?.resource?.id === 'ihris-user-loggedout';
+      const [scheme, token] = String(req.headers.authorization || '').split(' ');
+      if (loggedOut && token && /^bearer$/i.test(scheme)) {
+        // API access when iHRIS is the IDP. The token names the user only; their
+        // current account and permissions are loaded: see modules/tokenAuth.js
+        return tokenAuth.verify(token).then((found) => {
+          if (!found) return refuse();
+          req.user = found;
+          return next();
+        }).catch((err) => {
+          logger.error('Token check failed: ' + err.message);
+          return refuse();
+        });
       }
+      if (loggedOut) return refuse();
       return next();
     } else {
       return next();

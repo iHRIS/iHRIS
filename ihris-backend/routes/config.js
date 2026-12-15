@@ -11,6 +11,7 @@ const outcomes = ihrissmartrequire('config/operationOutcomes')
 const fhirDefinition = require('../modules/fhir/fhirDefinition')
 const reportAccess = require('../modules/reportAccess')
 const fhirAudit = require('../modules/fhir/fhirAudit')
+const tokenAuth = require('../modules/tokenAuth')
 const mixin = require('../mixin/generalMixin')
 const crypto = require('crypto')
 const logger = require('../winston')
@@ -100,24 +101,8 @@ router.get("/site", async function (req, res) {
                 }
 
             });
-            site.user.obj = JSON.parse(JSON.stringify(req.user, 0, 2))
-            let passwd = site.user.obj.resource.extension.find((ext) => {
-                return ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password"
-            })
-            if(passwd) {
-                let passwdExt = passwd.extension.findIndex((ext) => {
-                    return ext.url === 'password'
-                })
-                if(passwdExt != -1) {
-                    passwd.extension.splice(passwdExt, 1)
-                }
-                let saltExt = passwd.extension.findIndex((ext) => {
-                    return ext.url === 'salt'
-                })
-                if(saltExt != -1) {
-                    passwd.extension.splice(saltExt, 1)
-                }
-            }
+            // No hash, salt or reset link for the browser; passwordChanged stays
+            site.user.obj = tokenAuth.withoutPasswordData(req.user)
             filterNavigation(req.user, site.nav);
         }
     } else {
