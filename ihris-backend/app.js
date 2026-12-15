@@ -185,11 +185,15 @@ async function startUp() {
     secret: nconf.get('session:secret') || crypto.randomBytes(64).toString('hex'),
     resave: false,
     saveUninitialized: false,
+    // A session ends after session:idleHours (default 8) without a request.
+    // rolling: each request starts the time again, in the cookie and in Redis
+    rolling: true,
     // Add secure flag for HTTPS
     cookie: {
       secure: nconf.get('app:protocal') && nconf.get('app:protocal').toLowerCase() === 'https',
       httpOnly: true,
-      sameSite: 'lax'
+      sameSite: 'lax',
+      maxAge: Math.max(0.25, Number(nconf.get('session:idleHours')) || 8) * 60 * 60 * 1000
     }
   }));
 

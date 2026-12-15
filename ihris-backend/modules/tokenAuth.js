@@ -17,6 +17,8 @@
  * dropped after 10 minutes without use. Any change to an account, role or
  * task saved through iHRIS clears it at once (fhirAxios change hook).
  *
+ * Browser sessions use the same cache: see "sessions" below.
+ *
  * Settings: auth:tokens:enabled (default true), auth:tokenDuration (seconds
  * or e.g. "90m"; default 1 hour, at most 24 hours). Token access is off when
  * auth:secret is missing, shorter than 32 characters or a published example.
@@ -85,11 +87,16 @@ const fingerprint = (resource) => {
   const hash = (parts.find((p) => p.url === 'password') || {}).valueString
   const salt = (parts.find((p) => p.url === 'salt') || {}).valueString
   if (!hash) return ''
-  return crypto.createHmac('sha256', secret()).update(`${hash}:${salt || ''}`).digest('hex').slice(0, 32)
+  // Tokens are only issued when auth:secret is usable. Sessions also work
+  // without it: there the fingerprint stays on the server and only shows
+  // that the password changed
+  const key = secret() || nconf.get('session:secret') || 'ihris-session'
+  return crypto.createHmac('sha256', String(key)).update(`${hash}:${salt || ''}`).digest('hex').slice(0, 32)
 }
 
 /** A new token for a user whose password was just checked. */
 const issue = (userObj) => {
+  remember(userObj)
   const seconds = durationSeconds()
   const token = jwt.sign(
     { sub: userObj.resource.id, pwd: fingerprint(userObj.resource), jti: crypto.randomBytes(12).toString('hex') },
@@ -111,9 +118,24 @@ const load = async (id) => {
   } catch (err) {
     cache.delete(id)
     const status = err.response && err.response.status
-    if (status !== 404 && status !== 410) logger.error(`Could not load Person/${id} for an API token: ${err.message}`)
-    return null
+    // Only a missing account ends a session or refuses a token. Any other
+    // error (FHIR server down) is passed on, so users are not logged out
+    if (status === 404 || status === 410) return null
+    logger.error(`Could not load Person/${id}: ${err.message}`)
+    throw err
   }
+}
+
+/**
+ * Login and /auth/token have just read the account: keep that copy, so the
+ * next request does not use an older one (changed outside iHRIS) and refuse it.
+ */
+const remember = (userObj) => {
+  if (!userObj || !userObj.resource || !userObj.resource.id || !userObj.permissions) return
+  const now = Date.now()
+  cache.delete(userObj.resource.id)
+  cache.set(userObj.resource.id, { user: copyOf(userObj), loadedAt: now, usedAt: now })
+  if (cache.size > MAX_USERS) cache.delete(cache.keys().next().value)
 }
 
 /** The user's current account and permissions, through the cache. */
@@ -183,10 +205,48 @@ const verify = async (token) => {
   }
   const found = await current(claims.sub)
   if (!found || !found.resource || found.resource.active === false) return null
-  const expected = Buffer.from(fingerprint(found.resource))
-  const given = Buffer.from(claims.pwd)
-  if (!expected.length || expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) return null
-  return found
+  if (!fingerprint(found.resource) || !sameFingerprint(found.resource, claims.pwd)) return null
+  return copyOf(found)
+}
+
+const sameFingerprint = (resource, given) => {
+  const a = Buffer.from(fingerprint(resource))
+  const b = Buffer.from(String(given))
+  return a.length === b.length && crypto.timingSafeEqual(a, b)
+}
+
+// Each request gets its own copy, so that code changing req.user cannot change
+// the cached account that other requests use
+const copyOf = (found) => user.restoreUser(JSON.parse(JSON.stringify(found)))
+
+// ---------------------------------------------------------------- sessions
+/*
+ * Browser sessions work like tokens: the session (Redis) keeps only the user
+ * ID and the password fingerprint, never the account. Each request loads the
+ * current account through the same cache, so a deactivated or deleted
+ * account, a changed password or a changed role applies on the next request.
+ * Sessions saved in the old format (the whole account) are not accepted: those
+ * users log in again once.
+ */
+const SESSION_VERSION = 2
+
+/** What the session keeps for a user who just logged in. */
+const forSession = (userObj) => {
+  remember(userObj)
+  return { v: SESSION_VERSION, id: userObj.resource.id, pwd: fingerprint(userObj.resource) }
+}
+
+/** The current user for a session, or false when the session must end. */
+const fromSession = async (saved) => {
+  if (!saved || saved.v !== SESSION_VERSION || typeof saved.id !== 'string' || !ID.test(saved.id) ||
+      typeof saved.pwd !== 'string') {
+    return false
+  }
+  const found = await current(saved.id)
+  if (!found || !found.resource || found.resource.active === false) return false
+  // An account without a password (the logged-out user) stays without one
+  if (!sameFingerprint(found.resource, saved.pwd)) return false
+  return copyOf(found)
 }
 
 // The secret parts of the password data. Flags such as passwordChanged stay:
@@ -206,4 +266,4 @@ const removePasswordData = (userObj) => {
 /** A copy of the user without the secret password data, e.g. for the browser. */
 const withoutPasswordData = (userObj) => userObj && removePasswordData(JSON.parse(JSON.stringify(userObj)))
 
-module.exports = { usable, unavailable, issue, verify, forget, removePasswordData, withoutPasswordData, durationSeconds }
+module.exports = { usable, unavailable, issue, verify, forSession, fromSession, forget, removePasswordData, withoutPasswordData, durationSeconds }

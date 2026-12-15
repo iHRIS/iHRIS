@@ -12,6 +12,7 @@ import fhirpath from "fhirpath"
 import fhirutils from "./plugins/fhirutils"
 import utils from "./plugins/utils"
 import { i18n } from './i18n'
+import axios from 'axios'
 
 Vue.config.productionTip = false
 
@@ -28,6 +29,36 @@ Object.defineProperty(Vue.prototype, '$utils', {
 Vue.use(require('vue-moment'));
 export const eventBus = new Vue()
 Vue.use(IdleVue, { eventEmitter: eventBus, store, idleTime: 900000, startAtIdle: false })
+
+/*
+ * iHRIS login: the server ends a session when the account is deactivated or
+ * deleted, the password is changed elsewhere, or after 8 hours without use.
+ * The next request then gets 401 "Not logged in": go to the login page rather
+ * than leave a page that can no longer load anything. Other 401 answers (no
+ * permission) are left to the page.
+ */
+const sessionEnded = (status, body) =>
+  status === 401 && body && body.issue && body.issue[0] && body.issue[0].diagnostics === "Not logged in"
+const toLogin = () => {
+  if (!store.state.user.loggedin) return
+  store.commit('logout')
+  if (router.currentRoute.path !== "/") router.push("/").catch(() => {})
+}
+const watchForEndedSession = () => {
+  const baseFetch = window.fetch
+  window.fetch = (...args) => baseFetch(...args).then((response) => {
+    if (response.status === 401) {
+      response.clone().json().then((body) => {
+        if (sessionEnded(401, body)) toLogin()
+      }).catch(() => {})
+    }
+    return response
+  })
+  axios.interceptors.response.use(undefined, (error) => {
+    if (error && error.response && sessionEnded(error.response.status, error.response.data)) toLogin()
+    return Promise.reject(error)
+  })
+}
 
 fetch("/config/app").then((response)=> {
   response.json().then(data => {
@@ -114,6 +145,7 @@ fetch("/config/app").then((response)=> {
       });
     } else {
       Vue.prototype.$keycloak = null
+      watchForEndedSession()
       new Vue({
         router,
         store,

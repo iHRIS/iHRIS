@@ -30,6 +30,10 @@ passport.use(new GoogleStrategy(
     (req, accessToken, refreshToken, profile, done) => {
 
       user.lookupByProvider('google', profile.id).then((userObj) => {
+        if (userObj && userObj.resource.active === false) {
+          fhirAudit.login(userObj, req.ip, false, undefined, 'Google (account not active)')
+          return done(null, false)
+        }
         if (userObj) {
           fhirAudit.login(userObj, req.ip, true)
           done(null, userObj)
@@ -38,6 +42,10 @@ passport.use(new GoogleStrategy(
           let email = profile.emails.find(em => em.verified === true)
           if (email && email.value) {
             user.lookupByEmail(email.value).then((userObj) => {
+              if (!userObj || userObj.resource.active === false) {
+                fhirAudit.login(userObj || {}, req.ip, false, email.value, 'Google (no active account)')
+                return done(null, false)
+              }
               if (!userObj.resource.identifier) userObj.resource.identifier = []
               userObj.resource.identifier.push({system: 'google', value: profile.id})
               fhirAudit.login(userObj, req.ip, true, email.value)
@@ -73,6 +81,11 @@ passport.use('local', new LocalStrategy({passReqToCallback: true},
           done(null, false)
         } else {
           if (userObj.checkPassword(password)) {
+            if (userObj.resource.active === false) {
+              // Same answer as a wrong password; the reason goes to the audit
+              fhirAudit.login(userObj, req.ip, false, email, 'Password (account not active)')
+              return done(null, false)
+            }
             fhirAudit.login(userObj, req.ip, true, email)
             done(null, userObj)
           } else {
@@ -103,14 +116,25 @@ passport.use('custom-loggedout', new CustomStrategy(
     }
 ))
 
+/*
+ * SECURITY: the session keeps only the user ID and a password fingerprint.
+ * Never put the whole user back in it: a saved copy keeps its roles after
+ * they are removed, keeps working after the account is deactivated or the
+ * password is reset, and puts password hashes in the session store.
+ * See modules/tokenAuth.js ("sessions").
+ */
 passport.serializeUser((obj, callback) => {
-  //callback(null, user.id)
-  callback(null, obj)
+  callback(null, tokenAuth.forSession(obj))
 })
 
-passport.deserializeUser((obj, callback) => {
-  let userObj = user.restoreUser(obj)
-  callback(null, userObj)
+passport.deserializeUser((saved, callback) => {
+  tokenAuth.fromSession(saved).then((userObj) => {
+    // false ends the session: the user sees the login page
+    callback(null, userObj)
+  }).catch((err) => {
+    logger.error('Could not load the session user: ' + err.message)
+    callback(err)
+  })
 })
 
 router.use(passport.initialize())
@@ -269,9 +293,7 @@ router.post("/signup", (req, res) => {
 })
 
 router.post("/login", passport.authenticate('local', {}), (req, res) => {
-  // In place: this copy is also what the session (Redis) keeps
-  tokenAuth.removePasswordData(req.user)
-  res.status(200).json({ ok: true, user: req.user })
+  res.status(200).json({ ok: true, user: tokenAuth.withoutPasswordData(req.user) })
 })
 
 /** Does the reset request. Returns { user } or { user, reason } (for the log). */
