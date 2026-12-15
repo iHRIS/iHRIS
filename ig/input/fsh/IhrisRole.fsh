@@ -296,6 +296,18 @@ Title:           "iHRIS Task To Translate iHRIS"
 * extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#special
 * extension[attributes][0].extension[instance].valueId = "translator"
 
+// Lets a user read the audit records in the audit viewer (/audit).
+// Administrators already can. Opening a record also needs read access to it
+Instance:        ihris-task-audit
+InstanceOf:      IhrisTask
+Usage:           #example
+Title:           "iHRIS Task To Read Audit Records"
+* code = IhrisResourceCodeSystem#task
+* extension[name].valueString = "audit"
+* extension[attributes][0].extension[permission].valueCode = IhrisTaskPermissionCodeSystem#special
+* extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#special
+* extension[attributes][0].extension[instance].valueId = "audit"
+
 Instance:        ihris-task-navigation-password
 InstanceOf:      IhrisTask
 Usage:           #example

@@ -15,6 +15,7 @@ const nconf = require('../modules/config')
 const fhirAxios = require('../modules/fhir/fhirAxios')
 const outcomes = ihrissmartrequire('config/operationOutcomes')
 const reportAccess = require('../modules/reportAccess')
+const fhirAudit = require('../modules/fhir/fhirAudit')
 
 /*
  * A task controls who can open a report, for people and for other systems that
@@ -27,6 +28,14 @@ const reportAccess = require('../modules/reportAccess')
  * Never send an index, a script or a query to Elasticsearch as it came from
  * the browser. Use reportsFor() and buildSearch().
  */
+// Refused or failed requests are recorded as AuditEvents, and every export
+const recordReport = fhirAudit.recordResponse('report', {
+  failuresOnly: true,
+  description: (req) => req.path.split('/').filter(Boolean).slice(0, 2).join(' ')
+})
+router.use((req, res, next) =>
+  req.path.startsWith('/export/') ? next() : recordReport(req, res, next))
+
 const refuse = (res, err) => {
   if (err instanceof reportAccess.Refused) {
     return res.status(403).json({
@@ -309,7 +318,9 @@ router.get('/listFields/:index', mayOpenIndex, (req, res) => {
   })
 })
 
-router.post("/export/:format/:index", mayOpenIndex, (req, res) => {
+router.post("/export/:format/:index", fhirAudit.recordResponse('export', {
+  description: (req) => `${req.params.index} as ${req.params.format}`
+}), mayOpenIndex, (req, res) => {
   let searchQry
   try {
     searchQry = reportAccess.buildSearch(req.user, req.reports, req.body.query, {

@@ -28,6 +28,13 @@ const appsitepath =  global["appsitepath" + process.pid]
 
 const app = express();
 
+// iHRIS normally runs behind nginx, so every request comes from 127.0.0.1.
+// Trust the visitor address that the proxy on this server sends (in
+// X-Forwarded-For), and only from there, so it cannot be faked from outside.
+// To change it, set IHRIS_TRUST_PROXY to a value of Express's "trust proxy"
+// setting, for example the address of a proxy on another server.
+app.set('trust proxy', process.env.IHRIS_TRUST_PROXY || 'loopback');
+
 // Add security headers for HTTPS
 app.use((req, res, next) => {
   if (req.secure) {
@@ -185,6 +192,23 @@ async function startUp() {
 
   // app.use('/', indexRouter)
 
+  // Recorded as AuditEvents. Logins are recorded in the auth routes
+  const fhirAudit = require('./modules/fhir/fhirAudit');
+  const emailOf = (req) => req.body && (req.body.email || req.body.username);
+  const userFromQuery = (req) => req.query.userId && /^[A-Za-z0-9.-]{1,64}$/.test(req.query.userId) ? 'Person/' + req.query.userId : undefined;
+  app.post('/auth/signup', fhirAudit.recordResponse('signup', { email: emailOf }));
+  app.post('/auth/password-reset-request', fhirAudit.recordResponse('password-reset-request', { email: emailOf }));
+  app.post('/auth/reset-password', fhirAudit.recordResponse('password-reset', { what: userFromQuery }));
+  app.post('/auth/change-password', fhirAudit.recordResponse('password-change', { what: userFromQuery }));
+  app.use('/taskAndRole', fhirAudit.recordResponse('role-change', {
+    what: (req, body) => {
+      const r = body && body.resourceType && body.id ? body : req.body;
+      return r && r.resourceType && r.id
+        ? `${r.resourceType}/${r.id}` + (r.meta && r.meta.versionId ? `/_history/${r.meta.versionId}` : '')
+        : undefined;
+    },
+    description: (req) => req.path.replace(/^\//, ''),
+  }));
   app.use('/auth', authRouter);
   if (keycloak) {
     app.use(keycloak.middleware());
@@ -228,6 +252,7 @@ async function startUp() {
   app.use('/fhir', questionnaireRouter);
   app.use('/fhir', fhirRouter);
   app.use('/apps', ihrisApps);
+  app.use('/audit', require('./routes/audit'));
   app.use('/es', fhir2esRouter);
   if(nconf.get("fhir:flattener") === "fhir2sql") {
     app.use('/fhir2sql', fhir2sqlRouter);

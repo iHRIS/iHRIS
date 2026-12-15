@@ -10,6 +10,7 @@ const fhirAxios = nconf.fhirAxios
 const outcomes = ihrissmartrequire('config/operationOutcomes')
 const fhirDefinition = require('../modules/fhir/fhirDefinition')
 const reportAccess = require('../modules/reportAccess')
+const fhirAudit = require('../modules/fhir/fhirAudit')
 const mixin = require('../mixin/generalMixin')
 const crypto = require('crypto')
 const logger = require('../winston')
@@ -1879,6 +1880,7 @@ router.get('/report/es/:report', (req, res) => {
     // systems. The same rule protects its data in routes/fhir2es.js.
     // See notes/report_access.md
     if (!reportAccess.canOpenReport(req.user, report)) {
+        fhirAudit.record(req, { code: "report", what: "Basic/" + report, success: false, error: "Refused" })
         return res.status(403).json(outcomes.DENIED)
     }
     fhirAxios.read("Basic", report).then(async (resource) => {

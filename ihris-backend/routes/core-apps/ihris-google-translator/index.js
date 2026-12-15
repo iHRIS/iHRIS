@@ -10,6 +10,7 @@ const fhirAxios = nconf.fhirAxios
 
 const extractTexts = require("./extractTexts")
 const logger = require("../../../winston");
+const fhirAudit = ihrissmartrequire('modules/fhir/fhirAudit')
 
 const onprogressTranslations = []
 
@@ -48,11 +49,18 @@ router.use((req, res, next) => {
   const who = 'Person/' + (req.user.resource && req.user.resource.id)
   if (!mayTranslate(req.user)) {
     logger.error(`${req.method} /translator${req.path} refused for ${who}. It needs the task special "${TASK}".`)
-    return res.status(403).json(outcomes.DENIED)
   }
-  // Recorded at error level so that it shows with the default log settings
-  if (CHANGES.test(req.path)) {
-    logger.error(`Translator change: ${req.method} /translator${req.path} by ${who}`)
+  // Changes, and every refused request, are recorded as AuditEvents
+  if (CHANGES.test(req.path) || !mayTranslate(req.user)) {
+    return fhirAudit.recordResponse('translation', {
+      what: (req) => req.path === '/updateCodeSystem' && req.body && typeof req.body.id === 'string'
+        ? 'CodeSystem/' + req.body.id : undefined,
+      description: (req) => [req.path.split('/')[1], (req.body && req.body.locale) || req.path.split('/')[2], req.body && typeof req.body.path === 'string' ? req.body.path : '']
+        .filter(Boolean).join(' ').slice(0, 200)
+    })(req, res, () => {
+      if (!mayTranslate(req.user)) return res.status(403).json(outcomes.DENIED)
+      next()
+    })
   }
   next()
 })

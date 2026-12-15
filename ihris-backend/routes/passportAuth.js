@@ -523,20 +523,20 @@ router.post('/token', (req, res) => {
   user.lookupByEmail(email).then((userObj) => {
     if (!userObj) {
       winston.error('User not found');
-      fhirAudit.login(userObj, req.ip, false, email);
+      fhirAudit.login(userObj, req.ip, false, email, 'API token');
       return res.status(401).send();
     }
     if (userObj.checkPassword(password)) {
-      fhirAudit.login(userObj, req.ip, true, email);
+      fhirAudit.login(userObj, req.ip, true, email, 'API token');
       const token = jwt.sign({user: userObj}, secret, {expiresIn: tokenDuration});
       res.status(200).json({access_token: token});
     } else {
       winston.error('Invalid password');
-      fhirAudit.login(userObj, req.ip, false, email);
+      fhirAudit.login(userObj, req.ip, false, email, 'API token');
       return res.status(401).send();
     }
   }).catch((err) => {
-    fhirAudit.login({}, req.ip, false, email);
+    fhirAudit.login({}, req.ip, false, email, 'API token');
     return res.status(500).send();
   });
 });

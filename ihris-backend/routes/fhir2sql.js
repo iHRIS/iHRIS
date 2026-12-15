@@ -11,6 +11,7 @@ const logger = require('../winston')
 const nconf = require('../modules/config')
 const outcomes = ihrissmartrequire('config/operationOutcomes')
 const reportAccess = require('../modules/reportAccess')
+const fhirAudit = require('../modules/fhir/fhirAudit')
 const sequelize = new Sequelize(nconf.get("database:name"), nconf.get("database:username"), nconf.get("database:password"), {
   host: nconf.get("database:host") || 'localhost',
   port: nconf.get("database:port") || 5432,
@@ -194,6 +195,14 @@ const select = async (sql, values) => {
   return (await sequelize.query(sql, options))[0]
 }
 
+// Refused or failed requests are recorded as AuditEvents, and every export
+const recordReport = fhirAudit.recordResponse('report', {
+  failuresOnly: true,
+  description: (req) => req.path.split('/').filter(Boolean).slice(0, 2).join(' ')
+})
+router.use((req, res, next) =>
+  req.path.startsWith('/export/') ? next() : recordReport(req, res, next))
+
 router.get('/reports-list', safely(async (req, res) => {
   const tables = (await tableNames()).map((name) => name.toLowerCase())
   const reports = (await reportAccess.allReports()).filter((report) =>
@@ -233,7 +242,9 @@ const toCSV = (headers, rows) => {
 const safeLabel = (label) =>
   String(label || '').replace(/[^\p{L}\p{N} _-]/gu, ' ').trim().slice(0, 60) || 'report'
 
-router.post('/export/:format/:table', safely(async (req, res) => {
+router.post('/export/:format/:table', fhirAudit.recordResponse('export', {
+  description: (req) => `${req.params.table} as ${req.params.format}`
+}), safely(async (req, res) => {
   const table = await tableOf(req.user, req.params.table)
   const { headers, selected, query, sort } = req.body
   const areObjects = (list) => Array.isArray(list) && list.every((x) => x && typeof x === 'object')

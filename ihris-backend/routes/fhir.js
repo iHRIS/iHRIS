@@ -194,6 +194,7 @@ router.post("/:resource", (req, res) => {
     if ( allowed === true ) {
       resource = req.body
     } else if ( !allowed ) {
+      fhirAudit.record( req, { code: "create", description: "New " + req.body.resourceType, success: false, error: "Refused" } )
       return res.status(401).json( outcomes.DENIED )
     } else {
       resource = fhirFilter.filter( req.body, allowed )
@@ -221,7 +222,8 @@ router.post("/:resource", (req, res) => {
     } )
   } ).catch( (err) => {
     logger.error("Failed to preprocess security metadata ON POST"+err.message)
-    fhirAudit.create( req.user, req.ip, null, false, { resource: resource, err: err } )
+    // "resource" is not set yet here: using it stopped iHRIS
+    fhirAudit.create( req.user, req.ip, null, false, { resource: req.body, err: err } )
     let outcome = { ...outcomes.ERROR }
     outcome.issue[0].diagnostics = err.message
     return res.status(500).json( outcome )
@@ -335,6 +337,9 @@ router.put("/:resource/:id", (req, res) => {
   let update = req.body
   fhirSecurity.preProcess( update ).then( (uuid) => {
     let allowed = req.user.hasPermissionByObject( "write", update )
+    if ( allowed !== true ) {
+      fhirAudit.record( req, { code: "update", what: update.resourceType + "/" + update.id, success: false, error: "Refused" } )
+    }
     if ( !allowed ) {
       return res.status(401).json( outcomes.DENIED )
     }
@@ -523,7 +528,9 @@ router.get("/\\$short-name", (req, res) => {
 
 } )
 
-router.delete("/:resource/:id", (req, res) => {
+router.delete("/:resource/:id", fhirAudit.recordResponse( "delete", {
+  what: (req) => req.params.resource + "/" + req.params.id
+} ), (req, res) => {
   if ( !req.user ) {
     return res.status(401).json( outcomes.NOTLOGGEDIN )
   }

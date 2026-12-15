@@ -9,6 +9,20 @@ const fhirQuestionnaire = require('../modules/fhir/fhirQuestionnaire')
 const fhirModules = require('../modules/fhir/fhirModules')
 const outcomes = ihrissmartrequire('config/operationOutcomes')
 const logger = require('../winston')
+const fhirAudit = require('../modules/fhir/fhirAudit')
+
+/** One AuditEvent for each record a form created or changed. */
+const recordSaved = (req, results) => {
+    for (const entry of (results && results.entry) || []) {
+        const response = entry.response || {}
+        if (!response.location) continue
+        fhirAudit.record(req, {
+            code: String(response.status).startsWith("201") ? "create" : "update",
+            what: response.location.replace(/^.*?([A-Za-z]+\/[^/]+\/_history\/[^/]+).*$/, "$1"),
+            description: "Form " + req.body.questionnaire
+        })
+    }
+}
 
 /**
  * This route will process a QuestionnaireReponse and parse
@@ -75,9 +89,11 @@ router.post("/QuestionnaireResponse", (req, res, next) => {
                     fhirFilter.filterBundle("write", bundle, req.user)
                     let errorCheck = checkBundleForError(bundle)
                     if (errorCheck) {
+                        fhirAudit.record(req, { code: "update", description: "Form " + req.body.questionnaire, success: false, error: "Refused" })
                         return res.status(401).json(errorCheck)
                     }
                     fhirAxios.create(bundle).then((results) => {
+                        recordSaved(req, results)
                         if (module.postProcess) {
                             module.postProcess(req, results).then(() => {
                                 fhirSecurity.postProcess(results, uuid).then((results) => {
@@ -132,10 +148,12 @@ router.post("/QuestionnaireResponse", (req, res, next) => {
                 fhirFilter.filterBundle("write", bundle, req.user)
                 let errorCheck = checkBundleForError(bundle)
                 if (errorCheck) {
+                    fhirAudit.record(req, { code: "update", description: "Form " + req.body.questionnaire, success: false, error: "Refused" })
                     return res.status(401).json(errorCheck)
                 }
 
                 fhirAxios.create(bundle).then((results) => {
+                    recordSaved(req, results)
                     if (results.entry && results.entry.length > 0 && results.entry[0].response.location) {
                         req.body.subject = {reference: results.entry[0].response.location}
                     }
