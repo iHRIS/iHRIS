@@ -82,11 +82,30 @@ const runFilter = ( resource, fields, ignoreDefaults ) => {
   }
 }
 
+// Constraints already reported as failing, so the log gets each one once
+const failedConstraints = new Set()
+
 const fhirFilter = {
-  meetsConstraint: ( resource, constraint ) => {
+  /**
+   * Whether the resource meets a task's constraint (a FHIRPath expression).
+   * values: the logged-in user's values the expression may use, such as
+   * %practitioner, %person and %user (see User.prototype.constraintValues).
+   * An expression that cannot be evaluated never matches, so it can only
+   * take access away, never give it.
+   */
+  meetsConstraint: ( resource, constraint, values ) => {
     let query = "exists("+constraint+")"
     // Since it starts with exists, should return a single value in an array
-    let match = fhirpath.evaluate( resource, query )
+    let match
+    try {
+      match = fhirpath.evaluate( resource, query, values || {} )
+    } catch ( err ) {
+      if ( !failedConstraints.has( constraint ) ) {
+        failedConstraints.add( constraint )
+        console.error( "Task constraint cannot be evaluated, so it never matches: " + constraint + ": " + err.message )
+      }
+      return false
+    }
     let meets = false
     if ( match.length > 0 ) {
       meets = match.reduce( (accumulator, currentValue) => accumulator && currentValue )

@@ -7,6 +7,29 @@ const logger = require("fhir2es/winston");
 
 const ROLE_EXTENSION = "http://ihris.org/fhir/StructureDefinition/ihris-assign-role"
 const TASK_EXTENSION = "http://ihris.org/fhir/StructureDefinition/ihris-task"
+const PRACTITIONER_EXTENSION = "http://ihris.org/fhir/StructureDefinition/ihris-practitioner-reference"
+// Never offered to task constraints (%user): passwords, reset and API
+// tokens, and anything else secret stored on the account
+const SECRET_EXTENSION = /password|token|secret|otp/i
+const withoutSecrets = (value) => {
+    if (Array.isArray(value)) {
+        return value.map(withoutSecrets)
+    }
+    if (!value || typeof value !== "object") {
+        return value
+    }
+    const copy = {}
+    for (const key of Object.keys(value)) {
+        if (key === "extension" && Array.isArray(value.extension)) {
+            copy.extension = value.extension
+                .filter(ext => !(ext && typeof ext.url === "string" && SECRET_EXTENSION.test(ext.url)))
+                .map(withoutSecrets)
+        } else {
+            copy[key] = withoutSecrets(value[key])
+        }
+    }
+    return copy
+}
 
 const isObject = (obj) => {
     return (!!obj) && (obj.constructor === Object)
@@ -463,6 +486,8 @@ User.prototype.hasPermissionByObject = function (permission, resource) {
         return false
     }
     let allowed = {}
+    // The user's values for constraints, worked out only when one is checked
+    let values
     if (permissions.hasOwnProperty("*") && isObject(permissions["*"])) {
         allowed = permissions["*"]
     }
@@ -476,7 +501,7 @@ User.prototype.hasPermissionByObject = function (permission, resource) {
     if (permissions.hasOwnProperty("constraint") && isObject(permissions.constraint)) {
         let constraints = Object.keys(permissions.constraint)
         for (let constraint of constraints) {
-            if (fhirFilter.meetsConstraint(resource, constraint)) {
+            if (fhirFilter.meetsConstraint(resource, constraint, values || (values = this.constraintValues()))) {
                 if (permissions.constraint[constraint] === true) {
                     return true
                 } else if (isObject(permissions.constraint[constraint])) {
@@ -488,6 +513,30 @@ User.prototype.hasPermissionByObject = function (permission, resource) {
     }
     let fieldList = Object.keys(allowed)
     return fieldList.length === 0 ? false : fieldList
+}
+
+/**
+ * The logged-in user's values that a task constraint may use, so a role can
+ * give access to the user's own records. For example, on a Practitioner:
+ *   ('Practitioner/' + id) = %practitioner
+ * and on a Basic linked to a staff member:
+ *   extension.where(url = 'http://ihris.org/fhir/StructureDefinition/ihris-practitioner-reference').valueReference.reference = %practitioner
+ *
+ *   %person        "Person/<id>" of the user's account
+ *   %practitioner  the account's staff record, "Practitioner/<id>"; empty when
+ *                  there is none (Guest, applicants, most administrators)
+ *   %user          the account (Person) itself, without passwords, tokens or
+ *                  secrets, to reach any other link stored on it
+ * An empty value never equals anything, so such a rule matches no record.
+ */
+User.prototype.constraintValues = function () {
+    const account = this.resource || {}
+    const practitioner = (account.extension || []).find(ext => ext.url === PRACTITIONER_EXTENSION)
+    return {
+        person: account.id ? "Person/" + account.id : [],
+        practitioner: (practitioner && practitioner.valueReference && practitioner.valueReference.reference) || [],
+        user: withoutSecrets(account),
+    }
 }
 
 /**

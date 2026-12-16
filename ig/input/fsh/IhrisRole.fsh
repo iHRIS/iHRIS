@@ -450,6 +450,29 @@ Usage:          #example
 * extension[attributes][0].extension[permission].valueCode = IhrisTaskPermissionCodeSystem#read
 * extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#Practitioner
 
+// The user's own staff record in full (%practitioner is the staff record
+// linked to the account; empty when there is none, so nothing matches)
+Instance:       ihris-task-read-own-practitioner
+InstanceOf:     IhrisTask
+Title:          "iHRIS Task To Read Own Practitioner Record"
+Usage:          #example
+* code = IhrisResourceCodeSystem#task
+* extension[name].valueString = "read-own-practitioner"
+* extension[attributes][0].extension[permission].valueCode = IhrisTaskPermissionCodeSystem#read
+* extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#Practitioner
+* extension[attributes][0].extension[constraint].valueString = "('Practitioner/' + id) = %practitioner"
+
+// Every staff member's name, and nothing else from their record
+Instance:       ihris-task-read-practitioner-name
+InstanceOf:     IhrisTask
+Title:          "iHRIS Task To Read Practitioner Names"
+Usage:          #example
+* code = IhrisResourceCodeSystem#task
+* extension[name].valueString = "read-practitioner-name"
+* extension[attributes][0].extension[permission].valueCode = IhrisTaskPermissionCodeSystem#read
+* extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#Practitioner
+* extension[attributes][0].extension[field].valueString = "name"
+
 Instance:       ihris-task-read-practitioner-role-resource
 InstanceOf:     IhrisTask
 Title:          "iHRIS Task To Read PractitionerRole resource"
