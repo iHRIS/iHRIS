@@ -1,4 +1,7 @@
 const express = require('express');
+// Errors in async route handlers go to the error handler at the end of
+// startUp, instead of stopping iHRIS. Must stay before any route
+require('./modules/asyncErrors');
 const fileUpload = require('express-fileupload');
 const redis = require('redis');
 const session = require('express-session');
@@ -27,6 +30,15 @@ const appsitepath =  global["appsitepath" + process.pid]
 //const appcorepath =  global["appcorepath" + process.pid]
 
 const app = express();
+
+// A failed promise that nothing handled, outside any request (a timer, a
+// background job): write it to the log instead of stopping iHRIS for every
+// user. Errors inside a request are handled by modules/asyncErrors.js
+if (!process.listenerCount('unhandledRejection')) {
+  process.on('unhandledRejection', (reason) => {
+    logger.error('Unhandled promise rejection: ' + ((reason && reason.stack) || reason));
+  });
+}
 
 // iHRIS normally runs behind nginx, so every request comes from 127.0.0.1.
 // Trust the visitor address that the proxy on this server sends (in
@@ -320,6 +332,29 @@ async function startUp() {
   app.use(express.static(path.join(appsitepath, 'public')));
   app.use((req, res) => {
     res.sendFile(path.join(appsitepath, 'public/index.html'));
+  });
+  // SECURITY: the last handler for errors from any route. It writes the
+  // details to the log and answers with a plain message. Without it, Express
+  // sends the stack trace and file paths to the browser unless NODE_ENV is
+  // "production". Keep it last
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, req, res, next) => {
+    const status = Number(err && (err.status || err.statusCode));
+    const clientError = status >= 400 && status < 500;
+    const who = req.user && req.user.resource ? 'Person/' + req.user.resource.id : 'not logged in';
+    if (clientError) {
+      logger.warn(`${req.method} ${req.originalUrl} (${who}): ${status} ${err.message}`);
+    } else {
+      logger.error(`${req.method} ${req.originalUrl} (${who}) failed: ${(err && err.stack) || err}`);
+    }
+    if (res.headersSent) {
+      // Part of the answer has gone already: end it
+      return res.end();
+    }
+    if (clientError) {
+      return res.status(status).json({ message: err.expose ? err.message : 'Bad request' });
+    }
+    return res.status(500).json({ message: 'Request failed' });
   });
   configLoaded = true;
 }
