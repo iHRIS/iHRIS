@@ -335,6 +335,19 @@ Title:           "iHRIS Task To Install And Remove Apps"
 * extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#special
 * extension[attributes][0].extension[instance].valueId = "apps"
 
+// Lets a user use mHero (/mhero): send SMS and workflows to staff, cancel
+// scheduled messages, change contact groups and opt people out. Every
+// /mhero route needs it. Administrators already can
+Instance:        ihris-task-mhero
+InstanceOf:      IhrisTask
+Usage:           #example
+Title:           "iHRIS Task To Use mHero Messaging"
+* code = IhrisResourceCodeSystem#task
+* extension[name].valueString = "mhero"
+* extension[attributes][0].extension[permission].valueCode = IhrisTaskPermissionCodeSystem#special
+* extension[attributes][0].extension[resource].valueCode = IhrisTaskResourceCodeSystem#special
+* extension[attributes][0].extension[instance].valueId = "mhero"
+
 Instance:        ihris-task-navigation-password
 InstanceOf:      IhrisTask
 Usage:           #example

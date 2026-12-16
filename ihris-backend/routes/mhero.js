@@ -1,3 +1,13 @@
+/*
+ * SECURITY: every /mhero route needs the task special "mhero"
+ * (ihris-task-mhero). These routes send SMS and workflows to staff, cancel
+ * scheduled messages, change contact groups and opt people out, using the
+ * site's own mHero (emNutt) account. A login alone is not enough.
+ * Administrators already have the task.
+ * Do not add a route here without the check, and never send an error
+ * object back to the browser: axios errors carry the emNutt user name and
+ * password.
+ */
 const express = require("express");
 const router = express.Router();
 const moment = require("moment")
@@ -16,16 +26,70 @@ const fhirAxios = nconf.fhirAxios
 
 const outcomes = ihrissmartrequire('config/operationOutcomes')
 
+const TASK = 'mhero'
+const ID = /^[A-Za-z0-9.-]{1,64}$/
+const REFERENCE = /^[A-Za-z]{1,64}\/[A-Za-z0-9.-]{1,64}$/
+const INDEX = /^[A-Za-z0-9_-]{1,100}$/
+
+const userId = (req) => req.user && req.user.resource && req.user.resource.id
+
+const needsTask = (req, res, next) => {
+  if (!req.user || !userId(req) || userId(req) === 'ihris-user-loggedout') {
+    return res.status(401).json(outcomes.NOTLOGGEDIN)
+  }
+  if (
+    typeof req.user.hasPermissionByName !== 'function' ||
+    req.user.hasPermissionByName('special', 'special', TASK) !== true
+  ) {
+    logger.error(`${req.method} /mhero${req.path} refused for Person/${userId(req)}. It needs the task special "${TASK}".`)
+    return res.status(403).json(outcomes.DENIED)
+  }
+  next()
+}
+router.use(needsTask)
+
+const bad = (res, message) => res.status(400).json({ message })
+const isList = (value, pattern, max) =>
+  Array.isArray(value) && value.length > 0 && value.length <= max &&
+  value.every((item) => typeof item === 'string' && pattern.test(item))
+const ID_OR_REFERENCE = { test: (value) => ID.test(value) || REFERENCE.test(value) }
+
+const emnuttAuth = () => ({
+  withCredentials: true,
+  auth: {
+    username: nconf.get("emnutt:username"),
+    password: nconf.get("emnutt:password")
+  }
+})
+
+const reloadReports = () => {
+  fhirReports.setup().then(() => {
+    fhirReports.runReports()
+  }).catch((err) => {
+    logger.error(err.message)
+  })
+}
+
 /**
  * Send message
  */
 router.post("/send-message", function (req, res) {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN )
-  }
   logger.info('Sending mhero message')
   let errorOccured = false
-  let data = req.body
+  let data = req.body || {}
+  if (data.workflow !== undefined && data.workflow !== null && (typeof data.workflow !== 'string' || !ID.test(data.workflow))) {
+    return bad(res, 'Invalid workflow')
+  }
+  if (!data.workflow && (typeof data.sms !== 'string' || !data.sms)) {
+    return bad(res, 'A message or a workflow is required')
+  }
+  if (data.sendToMatchingTerms) {
+    if (!data.reportData || typeof data.reportData.indexName !== 'string' || !INDEX.test(data.reportData.indexName)) {
+      return bad(res, 'Invalid report')
+    }
+  } else if (!isList(data.practitioners, ID, 1000000)) {
+    return bad(res, 'Invalid recipients')
+  }
   let practitioners = []
   let preparePractitioners = new Promise((resolve) => {
     if(!data.sendToMatchingTerms) {
@@ -60,17 +124,14 @@ router.post("/send-message", function (req, res) {
     if(errorOccured) {
       return res.status(500).send()
     }
-    let messageKey
     let payload = []
     if (data.workflow) {
-      messageKey = data.workflow
       payload.push({
         contentReference: {
           reference: 'Basic/' + data.workflow
         }
       })
     } else if (data.sms) {
-      messageKey = data.sms
       payload.push({
         contentString: data.sms
       })
@@ -102,12 +163,12 @@ router.post("/send-message", function (req, res) {
       if(data.sendTimeCategory) {
         extension.push({
           url: 'sendCategory',
-          valueString: data.sendTimeCategory
+          valueString: String(data.sendTimeCategory)
         })
       }
       extension.push({
         url: 'cronExpression',
-        valueString: data.cronExpression
+        valueString: String(data.cronExpression)
       })
       communicationReq.extension.push({
         url: "http://mhero.org/fhir/StructureDefinition/sms-cron-expression-schedule",
@@ -119,6 +180,7 @@ router.post("/send-message", function (req, res) {
     if(!communicationReq.extension) {
       communicationReq.extension = []
     }
+    // The sender always comes from the login
     communicationReq.extension.push({
       url: 'sender',
       valueReference: {
@@ -129,12 +191,15 @@ router.post("/send-message", function (req, res) {
     let childrenReqIDs = [];
     async.each(practitioners, (practitioner, nxt) => {
       if(data.sendToMatchingTerms) {
-        practitioner = practitioner._source[data.reportData.indexName].split('/')
-        if(practitioner.length === 2) {
-          practitioner = practitioner[1]
-        } else {
-          practitioner = practitioner._source[data.reportData.indexName]
+        let value = practitioner && practitioner._source && practitioner._source[data.reportData.indexName]
+        if (typeof value !== 'string') {
+          return nxt()
         }
+        let parts = value.split('/')
+        practitioner = parts.length === 2 ? parts[1] : value
+      }
+      if (typeof practitioner !== 'string' || !ID.test(practitioner)) {
+        return nxt()
       }
       recipients.push({
         reference: "Practitioner/" + practitioner
@@ -145,13 +210,7 @@ router.post("/send-message", function (req, res) {
         tmpCommunicationReq.recipient = tmpRecipients
         recipients = []
         let url = URI(nconf.get("emnutt:base")).segment('CommunicationRequest');
-        axios.post(url.toString(), tmpCommunicationReq, {
-          withCredentials: true,
-          auth: {
-            username: nconf.get("emnutt:username"),
-            password: nconf.get("emnutt:password")
-          }
-        }).then((sendStatus) => {
+        axios.post(url.toString(), tmpCommunicationReq, emnuttAuth()).then((sendStatus) => {
           childrenReqIDs.push(sendStatus.data.reqID)
           return nxt()
         }).catch(err => {
@@ -166,13 +225,7 @@ router.post("/send-message", function (req, res) {
       if(recipients.length > 0) {
         communicationReq.recipient = recipients
         let url = URI(nconf.get("emnutt:base")).segment('CommunicationRequest');
-        axios.post(url.toString(), communicationReq, {
-          withCredentials: true,
-          auth: {
-            username: nconf.get("emnutt:username"),
-            password: nconf.get("emnutt:password")
-          }
-        }).then((sendStatus) => {
+        axios.post(url.toString(), communicationReq, emnuttAuth()).then((sendStatus) => {
           childrenReqIDs.push(sendStatus.data.reqID)
           if(errorOccured) {
             return res.status(500).json({childrenReqIDs, parentReqId})
@@ -189,133 +242,118 @@ router.post("/send-message", function (req, res) {
         res.status(201).json({childrenReqIDs, parentReqId});
       }
     })
+  }).catch((err) => {
+    logger.error(err.message)
+    if (!res.headersSent) {
+      res.status(500).send()
+    }
   })
 });
 
-router.get('/getProgress', (req, res) => {
-  let url = URI(nconf.get("emnutt:base")).segment('getProgress').toString();
+const progress = (segment) => (req, res) => {
+  let url = URI(nconf.get("emnutt:base")).segment(segment).toString();
   axios({
     url,
     params: {
-      requestIDs: req.query.requestIDs
+      requestIDs: typeof req.query.requestIDs === 'string' ? req.query.requestIDs : undefined
     },
-    withCredentials: true,
-    auth: {
-      username: nconf.get("emnutt:username"),
-      password: nconf.get("emnutt:password")
-    }
+    ...emnuttAuth()
   }).then((resp) => {
     return res.json(resp.data)
   }).catch((err) => {
-    console.log(err);
+    logger.error(err.message)
     return res.status(500).send()
   })
-});
-
-router.get('/clearProgress', (req, res) => {
-  let url = URI(nconf.get("emnutt:base")).segment('clearProgress').toString();
-  axios({
-    url,
-    params: {
-      requestIDs: req.query.requestIDs
-    },
-    withCredentials: true,
-    auth: {
-      username: nconf.get("emnutt:username"),
-      password: nconf.get("emnutt:password")
-    }
-  }).then((resp) => {
-    return res.json(resp.data)
-  }).catch((err) => {
-    console.log(err);
-    return res.status(500).send()
-  })
-});
+}
+router.get('/getProgress', progress('getProgress'));
+router.get('/clearProgress', progress('clearProgress'));
 
 router.post('/cancel-message-schedule', (req, res) => {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN )
+  let schedules = req.body && req.body.schedules
+  if (!isList(schedules, ID_OR_REFERENCE, 1000)) {
+    return bad(res, 'Invalid schedules')
   }
-  let schedules = req.body.schedules
   let url = URI(nconf.get("emnutt:base")).segment('cancelMessageSchedule');
-  axios.post(url.toString(), {schedules}, {
-    withCredentials: true,
-    auth: {
-      username: nconf.get("emnutt:username"),
-      password: nconf.get("emnutt:password")
-    }
-  }).then(response => {
+  axios.post(url.toString(), {schedules}, emnuttAuth()).then(response => {
     for(let schedule of schedules) {
       fhirAudit.update( req.user, req.ip, schedule, true )
     }
     res.status(200).json({childrenReqIDs: [response.data.reqID]});
   }).catch(err => {
+    logger.error(err.message)
     for(let schedule of schedules) {
       fhirAudit.update( req.user, req.ip, schedule, false )
     }
-    res.status(500).send(err);
+    // Never send err itself: it holds the emNutt password
+    res.status(500).json({ message: 'Could not cancel the schedule' });
   });
 })
 
-router.post('/subscribe-contact-groups', (req, res) => {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN )
+// Adds (subscribe) or removes (unsubscribe) the members in every group
+const changeGroups = (subscribe) => (req, res) => {
+  let subscriptionsData = req.body || {}
+  if (!isList(subscriptionsData.groups, ID, 1000) || !isList(subscriptionsData.members, REFERENCE, 100000)) {
+    return bad(res, 'Invalid groups or members')
   }
-  let subscriptionsData = req.body
   let errorOccured = false
   async.eachSeries(subscriptionsData.groups, (groupID, nxtSubscr) => {
     fhirAxios.read('Group', groupID).then((groupResource) => {
-      for(let memberID of subscriptionsData.members) {
-        let exist = groupResource.member && groupResource.member.find((member) => {
-          return member.entity.reference === memberID
-        })
-        if(!exist) {
-          if(!groupResource.member) {
-            groupResource.member = []
-          }
-          groupResource.member.push({
-            entity: {
-              reference: memberID
-            }
-          })
-        }
+      if (!Array.isArray(groupResource.member)) {
+        groupResource.member = []
       }
-      fhirAxios.update(groupResource).then((response) => {
+      if (subscribe) {
+        for(let memberID of subscriptionsData.members) {
+          let exist = groupResource.member.find((member) => {
+            return member.entity && member.entity.reference === memberID
+          })
+          if(!exist) {
+            groupResource.member.push({
+              entity: {
+                reference: memberID
+              }
+            })
+          }
+        }
+      } else {
+        groupResource.member = groupResource.member.filter((member) => {
+          return !(member.entity && subscriptionsData.members.includes(member.entity.reference))
+        })
+      }
+      return fhirAxios.update(groupResource).then((response) => {
         fhirAudit.update( req.user, req.ip, response.resourceType + "/" + response.id
-        + (response.meta.versionId ? "/_history/"+response.meta.versionId : ""), true )
-        return nxtSubscr();
+        + (response.meta && response.meta.versionId ? "/_history/"+response.meta.versionId : ""), true )
       }).catch((err) => {
-        console.log(err);
+        logger.error(err.message)
         errorOccured = true
-        fhirAudit.update( req.user, req.ip, groupResource.resourceType + "/" + groupResource.id, false, { resource: groupResource, err: err } )
-        return nxtSubscr();
+        fhirAudit.update( req.user, req.ip, "Group/" + groupID, false, { resource: groupResource, err: err } )
       })
-    })
+    }).catch((err) => {
+      logger.error(`mHero: could not read Group/${groupID}: ${err.message}`)
+      errorOccured = true
+    }).then(() => nxtSubscr())
   }, () => {
     if(errorOccured) {
       return res.status(500).send()
     }
-    fhirReports.setup().then(() => {
-      fhirReports.runReports()
-    }).catch((err) => {
-      logger.error( err.message )
-    })
+    reloadReports()
     return res.status(200).send()
   })
-})
+}
+router.post('/subscribe-contact-groups', changeGroups(true))
+router.post('/unsubscribe-contact-groups', changeGroups(false))
 
 router.post('/add-group', (req, res) => {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN )
+  let name = req.body && req.body.name
+  if (typeof name !== 'string' || !name.trim() || name.length > 200) {
+    return bad(res, 'A group name of up to 200 characters is required')
   }
-  let name = req.body.name
   let resource = {
     resourceType: 'Group',
     name,
   }
   fhirAxios.create(resource).then(async(response) => {
     fhirAudit.create( req.user, req.ip, response.resourceType + "/" + response.id
-        + (response.meta.versionId ? "/_history/"+response.meta.versionId : ""), true )
+        + (response.meta && response.meta.versionId ? "/_history/"+response.meta.versionId : ""), true )
     try {
       let reportsRunning = await fhirReports.setup()
       if ( reportsRunning ) {
@@ -333,58 +371,12 @@ router.post('/add-group', (req, res) => {
   })
 })
 
-router.post('/unsubscribe-contact-groups', (req, res) => {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN )
-  }
-  let errorOccured = false
-  let subscriptionsData = req.body
-  async.eachSeries(subscriptionsData.groups, (groupID, nxtSubscr) => {
-    fhirAxios.read('Group', groupID).then((groupResource) => {
-      for(let memberID of subscriptionsData.members) {
-        for(let index in groupResource.member) {
-          if(groupResource.member[index].entity.reference === memberID) {
-            groupResource.member.splice(index, 1)
-          }
-        }
-      }
-      fhirAxios.update(groupResource).then((response) => {
-        fhirAudit.update( req.user, req.ip, response.resourceType + "/" + response.id
-        + (response.meta.versionId ? "/_history/"+response.meta.versionId : ""), true )
-        return nxtSubscr();
-      }).catch((err) => {
-        fhirAudit.update( req.user, req.ip, groupResource.resourceType + "/" + groupResource.id, false, { resource: groupResource, err: err } )
-        errorOccured = true
-      })
-    })
-  }, () => {
-    if(errorOccured) {
-      return res.status(500).send()
-    }
-    fhirReports.setup().then(() => {
-      fhirReports.runReports()
-    }).catch((err) => {
-      logger.error( err.message )
-    })
-    return res.status(200).send()
-  })
-})
-
-router.put('/optout', (req, res) => {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN )
-  }
-  let url = URI(nconf.get("emnutt:base").replace('/fhir', '')).segment('optout');
-  axios.put(url.toString(), req.body, {
-    withCredentials: true,
-    auth: {
-      username: nconf.get("emnutt:username"),
-      password: nconf.get("emnutt:password")
-    }
-  }).then((response) => {
-    if(Array.isArray(response)) {
-      for(let entry of response) {
-        if(entry.response && entry.response.location) {
+const optout = (segment) => (req, res) => {
+  let url = URI(nconf.get("emnutt:base").replace('/fhir', '')).segment(segment);
+  axios.put(url.toString(), req.body, emnuttAuth()).then((response) => {
+    if(Array.isArray(response.data)) {
+      for(let entry of response.data) {
+        if(entry && entry.response && entry.response.location) {
           fhirAudit.update( req.user, req.ip, entry.response.location, true )
         }
       }
@@ -394,41 +386,14 @@ router.put('/optout', (req, res) => {
     logger.error(err.message)
     return res.status(500).send()
   });
-})
-
-router.put('/undoOptout', (req, res) => {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN )
-  }
-  let url = URI(nconf.get("emnutt:base").replace('/fhir', '')).segment('undoOptout');
-  axios.put(url.toString(), req.body, {
-    withCredentials: true,
-    auth: {
-      username: nconf.get("emnutt:username"),
-      password: nconf.get("emnutt:password")
-    }
-  }).then((response) => {
-    if(Array.isArray(response)) {
-      for(let entry of response) {
-        if(entry.response && entry.response.location) {
-          fhirAudit.update( req.user, req.ip, entry.response.location, true )
-        }
-      }
-    }
-    return res.status(200).send()
-  }).catch(err => {
-    logger.error(err.message)
-    return res.status(500).send()
-  });
-})
+}
+router.put('/optout', optout('optout'))
+router.put('/undoOptout', optout('undoOptout'))
 
 /**
  * Get all workflows
  */
-router.get("/workflows", function (req, res, next) {
-  if ( !req.user ) {
-    return res.status(401).json( outcomes.NOTLOGGEDIN )
-  }
+router.get("/workflows", function (req, res) {
   let queries = {
     '_profile': 'http://mhero.org/fhir/StructureDefinition/mhero-workflows'
   }
@@ -451,6 +416,9 @@ router.get("/workflows", function (req, res, next) {
         resourceType = ''
       }
       return callback(null, queries)
+    }).catch((err) => {
+      logger.error(err.message)
+      return callback(err)
     })
   }, (err) => {
     if (err) {
@@ -458,13 +426,13 @@ router.get("/workflows", function (req, res, next) {
     }
     let workflows = []
     for (let data of resourceData) {
-      workflow = data.resource && data.resource.extension && data.resource.extension.find((ext) => {
+      let workflow = data.resource && data.resource.extension && data.resource.extension.find((ext) => {
         return ext.url === "http://mhero.org/fhir/StructureDefinition/mhero-workflows-details"
       })
-      if (workflow) {
-        let name = workflow.extension.find((ext) => {
-          return ext.url === "name"
-        })
+      let name = workflow && workflow.extension && workflow.extension.find((ext) => {
+        return ext.url === "name"
+      })
+      if (name) {
         workflows.push({
           text: name.valueString,
           id: data.resource.id
