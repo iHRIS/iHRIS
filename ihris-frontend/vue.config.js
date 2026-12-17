@@ -1,6 +1,10 @@
 module.exports = {
   runtimeCompiler: true,
   publicPath: process.env.VUE_APP_PUBLIC_PATH || '/',
+  // No .js.map files in production builds: they publish the readable source,
+  // including a site's own (often private) pages. For a debug build:
+  // VUE_APP_SOURCE_MAP=true npm run build
+  productionSourceMap: process.env.VUE_APP_SOURCE_MAP === 'true',
 
   devServer: {
     proxy: {
