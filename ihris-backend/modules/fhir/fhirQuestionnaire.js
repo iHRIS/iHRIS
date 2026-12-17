@@ -337,6 +337,8 @@ const fhirQuestionnaire = {
 
         const processItems = (items) => {
           return new Promise( async (resolve,reject) => {
+            // Any error below must reject, or the request is never answered
+            try {
             for( let item of items ) {
               if ( item.item ) {
                 try {
@@ -353,6 +355,11 @@ const fhirQuestionnaire = {
                     return id.startsWith(item.linkId + "#")
                   })
                   question = questionnaireRef[linkId]
+                }
+                // A question sent without any answer is treated as not sent
+                // (the browser leaves out unanswered questions)
+                if ( item.answer === undefined || item.answer === null ) {
+                  continue
                 }
 
 
@@ -523,6 +530,9 @@ const fhirQuestionnaire = {
               }
             }
             resolve()
+            } catch( err ) {
+              reject( err )
+            }
           } )
         }
 
