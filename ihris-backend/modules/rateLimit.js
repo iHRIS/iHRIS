@@ -63,6 +63,68 @@ const create = (name, defaults) => {
   return limiter
 }
 
+/**
+ * Counts failures only, e.g. wrong passwords for one account, whatever address
+ * they come from. After "perEmail" failures within "emailMinutes", the key is
+ * locked for "lockMinutes"; then counting starts again. Settings
+ * auth:limits:<name>:perEmail, :emailMinutes and :lockMinutes.
+ *
+ * Returns { locked(key), minutesLeft(key), fail(key), clear(key) }.
+ * fail() returns true when that failure started a lock.
+ */
+const failures = (name, defaults) => {
+  const keys = new Map()
+  const setting = (key) => {
+    const value = Number(nconf.get(`auth:limits:${name}:${key}`))
+    return Number.isFinite(value) && value > 0 ? value : defaults[key]
+  }
+  const id = (key) => String(key || '').trim().toLowerCase()
+  const until = (key) => (keys.get(id(key)) || {}).until || 0
+  const limiter = {
+    keys,
+    locked: (key) => until(key) > Date.now(),
+    minutesLeft: (key) => Math.max(1, Math.ceil((until(key) - Date.now()) / 60000)),
+    fail: (key) => {
+      const max = setting('perEmail')
+      const minutes = setting('emailMinutes')
+      const k = id(key)
+      if (!max || !minutes || !k) return false
+      const now = Date.now()
+      const entry = keys.get(k) || { times: [], until: 0 }
+      if (entry.until > now) return false
+      entry.times = entry.times.filter((t) => t > now - minutes * 60 * 1000)
+      entry.times.push(now)
+      let started = false
+      if (entry.times.length >= max) {
+        entry.until = now + (setting('lockMinutes') || minutes) * 60 * 1000
+        entry.times = []
+        started = true
+      }
+      if (!keys.has(k) && keys.size >= MAX_KEYS) {
+        // Full: forget the oldest keys that are not locked, so that filling
+        // the list cannot unlock an account
+        for (const [old, value] of keys) {
+          if (value.until > now) continue
+          keys.delete(old)
+          if (keys.size < MAX_KEYS * 0.9) break
+        }
+      }
+      keys.set(k, entry)
+      return started
+    },
+    clear: (key) => { keys.delete(id(key)) },
+    clean: () => {
+      const now = Date.now()
+      const since = now - setting('emailMinutes') * 60 * 1000
+      for (const [k, entry] of keys) {
+        if (entry.until <= now && !entry.times.some((t) => t > since)) keys.delete(k)
+      }
+    },
+  }
+  limiters.push(limiter)
+  return limiter
+}
+
 setInterval(() => limiters.forEach((l) => l.clean()), 5 * 60 * 1000).unref()
 
-module.exports = { create }
+module.exports = { create, failures }

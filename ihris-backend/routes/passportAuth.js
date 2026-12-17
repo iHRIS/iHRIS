@@ -20,6 +20,24 @@ const CustomStrategy = require('passport-custom').Strategy
 
 const defaultUser = nconf.get("user:loggedout") || "ihris-user-loggedout"
 
+/*
+ * Wrong passwords are counted per account (the e-mail typed), from any
+ * address. After 10 within 15 minutes the account refuses password logins
+ * and API tokens for 15 minutes, even with the right password. A successful
+ * login, or a password set with an e-mailed link, clears the count. nginx
+ * limits each address as well. Settings auth:limits:login:perEmail,
+ * :emailMinutes and :lockMinutes. Kept in memory: a restart clears it.
+ */
+const loginLimit = rateLimit.failures('login', { perEmail: 10, emailMinutes: 15, lockMinutes: 15 })
+const minutes = (n) => n + (n === 1 ? ' minute' : ' minutes')
+const lockedReply = (email) => ({ ok: false, locked: true,
+  message: `Too many failed attempts for this account. Try again in ${minutes(loginLimit.minutesLeft(email))}.` })
+const wrongPassword = (email, ip) => {
+  if (loginLimit.fail(email)) {
+    logger.warn(`Login locked for ${minutes(loginLimit.minutesLeft(email))} after repeated wrong passwords: ${String(email).slice(0, 254)} (last from ${ip})`)
+  }
+}
+
 passport.use(new GoogleStrategy(
     {
       clientID: nconf.get("auth:google:clientId") || "not set",
@@ -78,6 +96,7 @@ passport.use('local', new LocalStrategy({passReqToCallback: true},
       user.lookupByEmail(email).then((userObj) => {
         if (!userObj) {
           fhirAudit.login(userObj, req.ip, false, email)
+          wrongPassword(email, req.ip)
           done(null, false)
         } else {
           if (userObj.checkPassword(password)) {
@@ -86,10 +105,12 @@ passport.use('local', new LocalStrategy({passReqToCallback: true},
               fhirAudit.login(userObj, req.ip, false, email, 'Password (account not active)')
               return done(null, false)
             }
+            loginLimit.clear(email)
             fhirAudit.login(userObj, req.ip, true, email)
             done(null, userObj)
           } else {
             fhirAudit.login(userObj, req.ip, false, email)
+            wrongPassword(email, req.ip)
             done(null, false)
           }
         }
@@ -292,7 +313,17 @@ router.post("/signup", (req, res) => {
   })
 })
 
-router.post("/login", passport.authenticate('local', {}), (req, res) => {
+// A locked account is refused before the password is checked
+const notLocked = (req, res, next) => {
+  const email = typeof req.body?.username === 'string' ? req.body.username : ''
+  if (email && loginLimit.locked(email)) {
+    fhirAudit.login({}, req.ip, false, email, 'Password (account locked)')
+    return res.status(429).json(lockedReply(email))
+  }
+  next()
+}
+
+router.post("/login", notLocked, passport.authenticate('local', {}), (req, res) => {
   res.status(200).json({ ok: true, user: tokenAuth.withoutPasswordData(req.user) })
 })
 
@@ -384,6 +415,7 @@ const setPasswordWithLink = (firstTime) => async (req, res) => {
   setPart(ext, "resetPasswordExpiry", "")
   if (firstTime) firstLogin.valueBoolean = false
   const saved = await userObj.update()
+  if (emailOf(resource)) loginLimit.clear(emailOf(resource))
   res.status(200).json({ ok: true, message: firstTime ? "Password changed successfully" : "Password reset successfully" })
   const name = (saved && saved.name && saved.name[0] && saved.name[0].text) || ""
   if (emailOf(resource)) {
@@ -427,6 +459,10 @@ router.post('/token', (req, res) => {
     fhirAudit.login({}, req.ip, false, email, 'API token (too many requests)')
     return res.status(429).json(TOO_MANY)
   }
+  if (loginLimit.locked(email)) {
+    fhirAudit.login({}, req.ip, false, email, 'API token (account locked)')
+    return res.status(429).json(lockedReply(email))
+  }
   user.lookupByEmail(email).then((userObj) => {
     let reason
     if (!userObj) {
@@ -440,8 +476,10 @@ router.post('/token', (req, res) => {
     }
     if (reason) {
       fhirAudit.login(userObj || {}, req.ip, false, email, `API token (${reason})`)
+      if (reason !== 'account not active') wrongPassword(email, req.ip)
       return res.status(401).json(NO_TOKEN)
     }
+    loginLimit.clear(email)
     fhirAudit.login(userObj, req.ip, true, email, 'API token')
     res.status(200).json(tokenAuth.issue(userObj))
   }).catch((err) => {

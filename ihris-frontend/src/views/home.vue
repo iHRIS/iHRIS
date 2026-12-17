@@ -320,6 +320,16 @@ export default {
               this.snackbar = true
               this.message = err.message
             })
+          } else if (response.status === 429) {
+            // Too many tries: this account is locked for a while (iHRIS), or
+            // this address is slowed down (web server, which answers in HTML)
+            response.json().catch(() => ({})).then((data) => {
+              const key = "App.hardcoded-texts.Too many failed attempts. Please wait a few minutes and try again."
+              this.message = (data && data.locked && data.message) ||
+                (this.$te(key) ? this.$t(key) : "Too many failed attempts. Please wait a few minutes and try again.")
+              this.snackbar = true
+              this.loggingin = false
+            })
           } else {
             this.message = this.$t("App.hardcoded-texts.Username or password is incorrect!")
             this.snackbar = true
