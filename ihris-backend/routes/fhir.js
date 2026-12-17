@@ -181,6 +181,8 @@ router.post("/", (req, res) => {
   if ( !req.user ) {
     return res.status(401).json( outcomes.NOTLOGGEDIN )
   }
+  // Bundles are not accepted here (yet): answer instead of leaving the request open
+  return res.status(501).json( { resourceType: "OperationOutcome", issue: [ { severity: "error", code: "not-supported", diagnostics: "Sending a bundle to /fhir/ is not supported" } ] } )
 })
 
 router.post("/:resource", (req, res) => {

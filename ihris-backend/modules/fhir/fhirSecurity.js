@@ -868,7 +868,9 @@ const fhirSecurity = {
 
     return new Promise( async (resolve, reject) => {
       let promises = []
-      if ( resource.id && ( !resource.meta.versionId || resource.meta.versionId !== "1" ) ) {
+      // meta is optional: without this check a record with an id but no meta
+      // threw here and the request never answered
+      if ( resource.id && resource.meta?.versionId !== "1" ) {
         fhirSecurity.replaceSecurity( resource, [] )
         try {
           let previous = await fhirAxios.read( resource.resourceType, resource.id )
@@ -883,7 +885,7 @@ const fhirSecurity = {
             }
           }
         } catch(err) {
-          reject(err)
+          return reject(err)
         }
       } else {
         for( let modName of Object.keys(fhirSecurity.modules) ) {
