@@ -166,7 +166,7 @@ const user = {
             findRoleResource.then(async () => {
                 await resolveTasks(roleResource);
                 await user.loadTaskList()
-                let tasks = roleResource.extension.filter(ext => ext.url === TASK_EXTENSION)
+                let tasks = (roleResource.extension || []).filter(ext => ext.url === TASK_EXTENSION)
                 for (let task of tasks) {
                     let permission = undefined
                     let resource = undefined
@@ -195,7 +195,7 @@ const user = {
 
                 }
 
-                let userRoles = roleResource.extension.filter(ext => ext.url === ROLE_EXTENSION)
+                let userRoles = (roleResource.extension || []).filter(ext => ext.url === ROLE_EXTENSION)
                 for (let role of userRoles) {
                     roles.push(role.valueReference.reference.split("/")[1])
                     await user.addRole({permissions, roleRef: role.valueReference.reference});
@@ -203,79 +203,69 @@ const user = {
                 resolve()
             }).catch(err => reject(err));
 
-            function resolveTasks(role) {
-                function checkTaskInIt(array, target) {
-                  return array.some(obj => JSON.stringify(obj) === JSON.stringify(target));
+            // Replace each task reference on the role with the task's attributes, and
+            // add the attributes of every task it includes (composite tasks), however
+            // deep. Finishes only after every included task has been added, so a user
+            // always gets the same permissions. (Before 16 December 2026 it could finish
+            // after the first included task, so the rest were sometimes left out,
+            // depending on how fast the FHIR server answered.)
+            async function resolveTasks(role) {
+                if (!Array.isArray(role.extension)) {
+                    return;
                 }
+                const ATTRIBUTES = `${nconf.get('profileBaseUrl')}/StructureDefinition/task-attributes`;
+                const COMPOSITE = `${nconf.get('profileBaseUrl')}/StructureDefinition/composite-task`;
+                const checkTaskInIt = (array, target) => array.some(obj => JSON.stringify(obj) === JSON.stringify(target));
 
-                async function resolveCompositeTasks(compositeTask, resolvedCompositeTasks, resolve, reject) {
+                // An included task that cannot be read is logged and left out, so the
+                // user gets fewer permissions, never more.
+                async function resolveCompositeTasks(compositeTask, resolvedCompositeTasks) {
                     if (checkTaskInIt(resolvedCompositeTasks, compositeTask)) {
-                        return resolve();
+                        return;
                     }
                     resolvedCompositeTasks.push(compositeTask);
-                    let taskId = compositeTask.valueReference.reference
-                    let id = taskId.split('/')[1];
+                    const id = (compositeTask.valueReference && compositeTask.valueReference.reference || '').split('/')[1];
+                    let res;
                     try {
-                        const res = await fhirAxios.read('Basic', id);
-                        const subTaskExt = res.extension && res.extension.find(ext => ext.url === `${nconf.get('profileBaseUrl')}/StructureDefinition/task-attributes`);
-                        const compositeTasks = res.extension && res.extension.filter(ext => ext.url === `${nconf.get('profileBaseUrl')}/StructureDefinition/composite-task`);
-                        if (subTaskExt) {
-                            let subTask = {};
-                            subTask.url = TASK_EXTENSION;
-                            subTask.extension = subTaskExt.extension;
-                            if (!checkTaskInIt(role.extension, subTask)) {
-                                role.extension.push(subTask);
-                            }
-                        }
-                        if (compositeTasks.length > 0) {
-                            for (let compositeTask of compositeTasks) {
-                                await resolveCompositeTasks(compositeTask, resolvedCompositeTasks, resolve, reject);
-                            }
-                        }
-                        resolve();
+                        res = await fhirAxios.read('Basic', id);
                     } catch (err) {
-                        winston.error(err);
-                        reject();
+                        winston.error(`Could not read included task ${id}: ${err.message || err}`);
+                        return;
+                    }
+                    const subTaskExt = res.extension && res.extension.find(ext => ext.url === ATTRIBUTES);
+                    if (subTaskExt) {
+                        const subTask = { url: TASK_EXTENSION, extension: subTaskExt.extension };
+                        if (!checkTaskInIt(role.extension, subTask)) {
+                            role.extension.push(subTask);
+                        }
+                    }
+                    for (const nested of (res.extension || []).filter(ext => ext.url === COMPOSITE)) {
+                        await resolveCompositeTasks(nested, resolvedCompositeTasks);
                     }
                 }
 
-                return new Promise((resolve, reject) => {
-                    if (Array.isArray(role.extension)) {
-                        const promises = [];
-                        role.extension.forEach((extension, index) => {
-                            promises.push(new Promise((resolve, reject) => {
-                                if (extension.url !== 'http://ihris.org/fhir/StructureDefinition/ihris-assign-task' || !extension.valueReference) {
-                                    return resolve();
-                                }
-                                const id = extension.valueReference.reference.split('/')[1];
-                                let resolvedCompositeTasks = [];
-                                fhirAxios.read('Basic', id).then(async (task) => {
-                                  const taskExt = task.extension && task.extension.find(ext => ext.url === `${nconf.get('profileBaseUrl')}/StructureDefinition/task-attributes`);
-                                  const compositeTasks = task.extension && task.extension.filter(ext => ext.url === `${nconf.get('profileBaseUrl')}/StructureDefinition/composite-task`);
-                                  if (taskExt) {
-                                    role.extension[index] = {};
-                                    role.extension[index].url = TASK_EXTENSION;
-                                    role.extension[index].extension = taskExt.extension;
-                                  }
-                                  if (compositeTasks.length > 0) {
-                                      for (let compositeTask of compositeTasks) {
-                                          await resolveCompositeTasks(compositeTask,resolvedCompositeTasks, resolve, reject);
-                                      }
-                                  }
-                                    resolve();
-                                }).catch((err) => {
-                                    winston.error(err);
-                                    return reject();
-                                });
-                            }));
-                        });
-                        Promise.all(promises).then(() => {
-                            resolve();
-                        }).catch(() => {
-                            reject();
-                        });
+                // A task on the role itself that cannot be read stops the login, as before.
+                await Promise.all(role.extension.map(async (extension, index) => {
+                    if (extension.url !== 'http://ihris.org/fhir/StructureDefinition/ihris-assign-task' || !extension.valueReference) {
+                        return;
                     }
-                });
+                    const id = extension.valueReference.reference.split('/')[1];
+                    let task;
+                    try {
+                        task = await fhirAxios.read('Basic', id);
+                    } catch (err) {
+                        winston.error(err);
+                        throw err;
+                    }
+                    const taskExt = task.extension && task.extension.find(ext => ext.url === ATTRIBUTES);
+                    if (taskExt) {
+                        role.extension[index] = { url: TASK_EXTENSION, extension: taskExt.extension };
+                    }
+                    const resolvedCompositeTasks = [];
+                    for (const compositeTask of (task.extension || []).filter(ext => ext.url === COMPOSITE)) {
+                        await resolveCompositeTasks(compositeTask, resolvedCompositeTasks);
+                    }
+                }));
             }
         })
     },
