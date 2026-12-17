@@ -16,6 +16,7 @@
  * - Creating, changing or deleting a role or task needs special / special /
  *   roles (ihris-task-roles), the task of the roles app.
  */
+const accountSecrets = require('./accountSecrets')
 const fhirAxios = require('./fhir/fhirAxios')
 
 const SD = 'http://ihris.org/fhir/StructureDefinition/'
@@ -86,11 +87,14 @@ const stored = async (type, id) => {
   }
 }
 
-/** Checks every Person, role and task in a form's bundle. Returns a refusal or null. */
+/** Checks every Person, role and task in a form's bundle. Returns a refusal or null.
+ *  Accounts saved without their password keep the stored one (also for admins). */
 const bundleRefusal = async (user, bundle) => {
-  if (!user || isAdmin(user)) return null
+  if (!user) return null
+  const admin = isAdmin(user)
   for (const entry of (bundle && bundle.entry) || []) {
     const method = String((entry && entry.request && entry.request.method) || '').toUpperCase()
+    if (admin && !(method === 'PUT' && entry.resource && entry.resource.resourceType === 'Person')) continue
     if (method === 'DELETE') {
       const [type, id] = String(entry.request.url || '').split('?')[0].split('/')
       const why = refusal(user, null, await stored(type, id))
@@ -101,6 +105,9 @@ const bundleRefusal = async (user, bundle) => {
     if (!resource || !needsStored(resource.resourceType)) continue
     const id = method === 'POST' ? null : resource.id
     const previous = await stored(resource.resourceType, id)
+    // An account saved without its password keeps the stored one
+    if (method === 'PUT') accountSecrets.keep(resource, previous)
+    if (admin) continue
     const why = refusal(user, resource, previous)
     if (why) return why
   }

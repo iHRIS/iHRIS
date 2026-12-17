@@ -14,9 +14,18 @@ const createDOMPurify = require('dompurify')
 const outcomes = ihrissmartrequire('config/operationOutcomes')
 const logger = require('../winston')
 const accountRoles = require('../modules/accountRoles')
+const accountSecrets = require('../modules/accountSecrets')
 
 const window = new JSDOM('').window
 const DOMPurify = createDOMPurify(window)
+
+// Password secrets on accounts are never sent back, to anyone
+// (modules/accountSecrets.js)
+router.use( (req, res, next) => {
+  const json = res.json.bind( res )
+  res.json = (body) => json( accountSecrets.strip( body ) )
+  next()
+} )
 
 // Accounts, roles and tasks: who may give roles and manage accounts
 // (modules/accountRoles.js). Runs before the handlers below.
@@ -28,7 +37,11 @@ const checkAccountRoles = (req, res, next) => {
   const id = deleting ? req.params.id : ( req.method === "PUT" ? ( req.body && req.body.id ) || req.params.id : null )
   accountRoles.stored( deleting ? req.params.resource : type, id ).then( (previous) => {
     const why = accountRoles.refusal( req.user, deleting ? null : req.body, previous )
-    if ( !why ) return next()
+    if ( !why ) {
+      // A record sent back without its password keeps the stored one
+      if ( req.method === "PUT" ) accountSecrets.keep( req.body, previous )
+      return next()
+    }
     fhirAudit.record( req, { code: deleting ? "delete" : ( req.method === "PUT" ? "update" : "create" ),
       what: ( type || req.params.resource ) + ( id ? "/" + id : "" ), success: false, error: why } )
     let outcome = { resourceType: "OperationOutcome", issue: [ { severity: "error", code: "forbidden", diagnostics: why } ] }
