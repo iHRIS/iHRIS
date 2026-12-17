@@ -9,6 +9,7 @@ const fhirAxios = nconf.fhirAxios
 const fhirAudit = require('../modules/fhir/fhirAudit')
 const sendEmail = require('../modules/sendEmail')
 const rateLimit = require('../modules/rateLimit')
+const passwordHash = require('../modules/passwordHash')
 const clientUrl = nconf.get('auth:CLIENT_URL')
 
 const passport = require('passport')
@@ -93,13 +94,16 @@ passport.use(new GoogleStrategy(
 
 passport.use('local', new LocalStrategy({passReqToCallback: true},
     (req, email, password, done) => {
-      user.lookupByEmail(email).then((userObj) => {
+      user.lookupByEmail(email).then(async (userObj) => {
         if (!userObj) {
+          // Same work as a real check, so the time taken does not tell
+          await user.hashPasswordAsync(password, 'no-account')
           fhirAudit.login(userObj, req.ip, false, email)
           wrongPassword(email, req.ip)
           done(null, false)
         } else {
-          if (userObj.checkPassword(password)) {
+          // Also upgrades an old hash, before the session is made
+          if (await userObj.checkPasswordAsync(password)) {
             if (userObj.resource.active === false) {
               // Same answer as a wrong password; the reason goes to the audit
               fhirAudit.login(userObj, req.ip, false, email, 'Password (account not active)')
@@ -407,9 +411,9 @@ const setPasswordWithLink = (firstTime) => async (req, res) => {
     logger.error(`Password set with an invalid or expired link for Person/${userId}`)
     return res.status(400).json(BAD_LINK)
   }
-  const salt = crypto.randomBytes(16).toString('hex')
-  setPart(ext, "password", crypto.pbkdf2Sync(newPassword, salt, 1000, 64, 'sha512').toString('hex'))
-  setPart(ext, "salt", salt)
+  const made = await passwordHash.hashAsync(newPassword)
+  setPart(ext, "password", made.hash)
+  setPart(ext, "salt", made.salt)
   // The link works once
   setPart(ext, "resetPasswordToken", "")
   setPart(ext, "resetPasswordExpiry", "")
@@ -463,13 +467,13 @@ router.post('/token', (req, res) => {
     fhirAudit.login({}, req.ip, false, email, 'API token (account locked)')
     return res.status(429).json(lockedReply(email))
   }
-  user.lookupByEmail(email).then((userObj) => {
+  user.lookupByEmail(email).then(async (userObj) => {
     let reason
     if (!userObj) {
       // Same work as a real check, so the time taken does not tell
-      user.hashPassword(password, 'no-account')
+      await user.hashPasswordAsync(password, 'no-account')
       reason = 'no account'
-    } else if (!userObj.checkPassword(password)) {
+    } else if (!await userObj.checkPasswordAsync(password)) {
       reason = 'wrong password'
     } else if (userObj.resource.active === false) {
       reason = 'account not active'
@@ -496,7 +500,7 @@ router.get('/test', (req, res) => {
 function hashPassword(password1, userId, resetToken) {
   const password = password1.toString().trim()
   const salt = crypto.randomBytes(16).toString('hex')
-  const passwordHash = crypto.pbkdf2Sync(password, salt, 1000, 64, 'sha512').toString('hex')
+  const newHash = passwordHash.hash(password, salt).hash
   let hash = crypto.pbkdf2Sync(userId, resetToken, 1000, 64, 'sha512').toString('hex')
   let expireTime = new Date(Date.now() + (60 * 60 * 1000))
   return {
@@ -504,7 +508,7 @@ function hashPassword(password1, userId, resetToken) {
     "extension": [
       {
         "url": "password",
-        "valueString": passwordHash
+        "valueString": newHash
       },
       {
         "url": "salt",

@@ -1,6 +1,7 @@
 const nconf = require('./config')
 const fhirAxios = nconf.fhirAxios
 const crypto = require('crypto')
+const passwordHash = require('./passwordHash')
 const fhirFilter = require('./fhir/fhirFilter')
 const winston = require('winston')
 const logger = require("fhir2es/winston");
@@ -99,13 +100,9 @@ const user = {
             reject(err);
         });
     }),
-    hashPassword: (password, salt) => {
-        if (!salt) {
-            salt = crypto.randomBytes(16).toString('hex')
-        }
-        let hash = crypto.pbkdf2Sync(password, salt, 1000, 64, 'sha512').toString('hex')
-        return {hash: hash, salt: salt}
-    },
+    // A new password hash: { hash, salt } (modules/passwordHash.js)
+    hashPassword: (password, salt) => passwordHash.hash(password, salt),
+    hashPasswordAsync: (password, salt) => passwordHash.hashAsync(password, salt),
     tasksLoaded: false,
     tasksLoading: false,
     valueSet: {},
@@ -549,12 +546,39 @@ User.prototype.checkPassword = function (password) {
         winston.error("Hash or salt doesn't exist in user " + this.resource.id)
         return false
     }
-    let compare = user.hashPassword(password, salt.valueString)
-    if (compare.hash === hash.valueString) {
-        return true
-    } else {
+    return passwordHash.verify(password, salt.valueString, hash.valueString)
+}
+
+/**
+ * Checks a password without blocking other requests, and replaces an old or
+ * wrapped hash with a current one when it is right (unless upgrade is false,
+ * e.g. when a new password is about to be saved anyway). The new hash is saved
+ * before this resolves, so a session or token made afterwards matches it.
+ * Resolves true or false.
+ */
+User.prototype.checkPasswordAsync = async function (password, { upgrade = true } = {}) {
+    const details = (this.resource.extension || []).find(ext =>
+        ext.url === "http://ihris.org/fhir/StructureDefinition/ihris-password")
+    const hash = details && (details.extension || []).find(ext => ext.url === "password")
+    const salt = details && (details.extension || []).find(ext => ext.url === "salt")
+    if (!hash || !hash.valueString || !salt || !salt.valueString) {
+        winston.error("Hash or salt doesn't exist in user " + this.resource.id)
         return false
     }
+    if (!await passwordHash.verifyAsync(password, salt.valueString, hash.valueString)) return false
+    if (upgrade && passwordHash.needsUpgrade(hash.valueString)) {
+        const old = hash.valueString
+        try {
+            hash.valueString = (await passwordHash.hashAsync(password, salt.valueString)).hash
+            await this.update()
+            winston.info("Password hash upgraded for Person/" + this.resource.id)
+        } catch (err) {
+            // Keep working with the old hash; try again at the next login
+            hash.valueString = old
+            winston.error("Password hash upgrade failed for Person/" + this.resource.id + ": " + err.message)
+        }
+    }
+    return true
 }
 
 User.prototype.verifyOtp = function (otp) {

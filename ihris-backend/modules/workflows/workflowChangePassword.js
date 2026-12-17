@@ -2,6 +2,7 @@ const nconf = require('../config')
 const user = require('../user')
 const winston = require('winston')
 const crypto = require('crypto')
+const passwordHash = require('../passwordHash')
 const fhirAxios = nconf.fhirAxios
 
 const PASS_EXTENSION = "http://ihris.org/fhir/StructureDefinition/ihris-password"
@@ -30,8 +31,7 @@ const workflowChangePassword = {
             winston.error( "Hash or salt doesn't exist in user "+userResource.name.text )
             resolve(await workflowChangePassword.outcome("Hash or salt doesn't exist in user "+userResource.name.text))
           }
-          let compare = await workflowChangePassword.hashPassword( oldpassword, salt.valueString )
-          if ( compare.hash !== hash.valueString ) {
+          if ( !await passwordHash.verifyAsync( oldpassword, salt.valueString, hash.valueString ) ) {
             resolve(await workflowChangePassword.outcome("Old Password doesn't match password on record for user "+userResource.name.text))
           }
         } catch (err) {
@@ -49,8 +49,7 @@ const workflowChangePassword = {
             try {
               let passwordExt = []
               let password = req.body.item[0].item[1].answer[0].valueString
-              let salt = crypto.randomBytes(16).toString('hex')
-              let hash = crypto.pbkdf2Sync( password, salt, 1000, 64, 'sha512' ).toString('hex')
+              let { hash, salt } = await passwordHash.hashAsync( password )
 
               passwordExt.push({ url:"password",
                         valueString: hash
@@ -101,13 +100,7 @@ const workflowChangePassword = {
         }
     })
   },
-  hashPassword: ( password, salt ) => {
-    if ( !salt ) {
-      salt = crypto.randomBytes(16).toString('hex')
-    }
-    let hash = crypto.pbkdf2Sync( password, salt, 1000, 64, 'sha512' ).toString('hex')
-    return { hash: hash, salt: salt }
-  },
+  hashPassword: ( password, salt ) => passwordHash.hash( password, salt ),
   outcome: (message) => {
     return new Promise ((resolve, reject ) => {
       let outcomeBundle = {

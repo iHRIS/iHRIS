@@ -1,5 +1,6 @@
 const winston = require('winston')
 const crypto = require("crypto");
+const passwordHash = require("../passwordHash")
 const ihrissmartrequire = require("ihrissmartrequire")
 const fhirQuestionnaire = ihrissmartrequire('modules/fhir/fhirQuestionnaire')
 const user = ihrissmartrequire('modules/user')
@@ -55,8 +56,7 @@ const workflowUser = {
           }
         })
         if(initialPassword && initialPassword.valueString) {
-          salt = crypto.randomBytes(16).toString('hex')
-          hash = crypto.pbkdf2Sync( initialPassword.valueString, salt, 1000, 64, 'sha512' ).toString('hex')
+          ;({ hash, salt } = await passwordHash.hashAsync( initialPassword.valueString ))
         }
         if(!person.extension) {
           person.extension = []

@@ -45,8 +45,8 @@ var user = {
 
 if ( nconf.get("password") ) {
   const password = fs.readFileSync( nconf.get("password") ).toString().trim()
-  const salt = crypto.randomBytes(16).toString('hex')
-  const passwordHash = crypto.pbkdf2Sync( password, salt, 1000, 64, 'sha512').toString('hex')
+  // Same format as iHRIS itself (ihris-backend/modules/passwordHash.js)
+  const { hash: passwordHash, salt } = require('../ihris-backend/modules/passwordHash').hash( password )
   var passwordExtension = {
     "url" : "http://ihris.org/fhir/StructureDefinition/ihris-password",
     "extension" : [
