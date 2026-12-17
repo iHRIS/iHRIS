@@ -251,10 +251,41 @@ async function startUp() {
   mountCustomRoute("true")
   // end of mounting site routes that must be authenticated
 
+  // Kibana dashboards through iHRIS:
+  // - only users with the Dashboard menu task, or full administrators;
+  // - users act in Kibana as kibana:username / kibana:password, which should be
+  //   a read-only Kibana account. Without it the Elasticsearch account is used,
+  //   as before, which is usually a superuser: every dashboard user could then
+  //   read, change or delete any data in Elasticsearch;
+  // - full administrators act as the Elasticsearch account and keep all of Kibana;
+  // - Dev Tools (any Elasticsearch command) and Kibana's management pages are
+  //   for full administrators only, whatever the Kibana account allows.
+  const kibanaUser = nconf.get('kibana:username')
+  if (!kibanaUser) {
+    logger.warn('kibana:username is not set: dashboard users act in Kibana as the Elasticsearch account (' + nconf.get('elasticsearch:username') + ')')
+  }
+  const basicAuth = (user, pass) => 'Basic ' + Buffer.from(user + ':' + (pass || '')).toString('base64')
+  const KIBANA_ADMIN_ONLY = /^\/(app\/(dev_tools|management)|api\/console)(\/|$)/i
+  app.use('/dashboards', (req, res, next) => {
+    const admin = !!req.user && req.user.hasPermissionByName('*', '*') === true
+    if (!admin && !(req.user && req.user.hasPermissionByName('special', 'navigation', 'dashboard') === true)) {
+      return res.status(403).json(outcomes.DENIED)
+    }
+    let kibanaPath
+    try { kibanaPath = path.posix.normalize(decodeURIComponent(req.path)) } catch (err) { return res.status(400).json(outcomes.ERROR) }
+    if (!admin && KIBANA_ADMIN_ONLY.test(kibanaPath)) {
+      return res.status(403).json(outcomes.DENIED)
+    }
+    req.kibanaAuth = (admin || !kibanaUser)
+      ? basicAuth(nconf.get('elasticsearch:username'), nconf.get('elasticsearch:password'))
+      : basicAuth(kibanaUser, nconf.get('kibana:password'))
+    next()
+  })
   // This has to be before the body parser or it won't proxy a POST body
   app.use('/dashboards', createProxyMiddleware({
     target: nconf.get('kibana:base') || 'http://localhost:5601',
-    auth: `${nconf.get('elasticsearch:username')}:${nconf.get('elasticsearch:password')}`,
+    // the account is chosen per user above; never one sent by the browser
+    onProxyReq: (proxyReq, req) => { proxyReq.setHeader('authorization', req.kibanaAuth) },
     // headers: { 'kbn-xsrf': true },
     // changeOrigin: true,
     // ws: true,
