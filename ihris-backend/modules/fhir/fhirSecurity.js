@@ -508,7 +508,8 @@ const fhirSecurityPractitioner = {
   addPractitionerSecurityOnBundleResponse: (bundle) => {
     let processed = []
     let locationCache = {}
-    for( let entry of bundle.entry ) {
+    // A form that saved nothing gets a response with no entries at all
+    for( let entry of bundle.entry || [] ) {
       if ( entry.response && entry.response.location ) {
         let parts = entry.response.location.split('/')
         if ( parts.length < 2 ) {
