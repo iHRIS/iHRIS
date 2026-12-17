@@ -11,6 +11,7 @@ const outcomes = ihrissmartrequire('config/operationOutcomes')
 const logger = require('../winston')
 const fhirAudit = require('../modules/fhir/fhirAudit')
 const formPasswords = require('../modules/fhir/formPasswords')
+const accountRoles = require('../modules/accountRoles')
 
 /** One AuditEvent for each record a form created or changed. */
 const recordSaved = (req, results) => {
@@ -43,6 +44,19 @@ router.post("/QuestionnaireResponse", (req, res, next) => {
             return res.status(500).json(outcomes.ERROR)
         })
     }
+
+    // Accounts, roles and tasks in the form (modules/accountRoles.js).
+    // Resolves true to go on; otherwise the answer has been sent.
+    const accountCheck = (bundle) => accountRoles.bundleRefusal(req.user, bundle).then((why) => {
+        if (!why) return true
+        fhirAudit.record(req, { code: "update", description: "Form " + req.body.questionnaire, success: false, error: why })
+        res.status(403).json({ resourceType: "OperationOutcome", issue: [ { severity: "error", code: "forbidden", diagnostics: why } ] })
+        return false
+    }).catch((err) => {
+        logger.error("Account and role check failed: " + err.message)
+        res.status(500).json(outcomes.ERROR)
+        return false
+    })
 
     const checkBundleForError = (bundle) => {
         if (bundle.entry) {
@@ -102,7 +116,8 @@ router.post("/QuestionnaireResponse", (req, res, next) => {
                         fhirAudit.record(req, { code: "update", description: "Form " + req.body.questionnaire, success: false, error: "Refused" })
                         return res.status(401).json(errorCheck)
                     }
-                    fhirAxios.create(bundle).then((results) => {
+                    accountCheck(bundle).then((ok) => ok ? fhirAxios.create(bundle) : null).then((results) => {
+                        if (!results) return
                         recordSaved(req, results)
                         if (module.postProcess) {
                             module.postProcess(req, results).then(() => {
@@ -162,7 +177,8 @@ router.post("/QuestionnaireResponse", (req, res, next) => {
                     return res.status(401).json(errorCheck)
                 }
 
-                fhirAxios.create(bundle).then((results) => {
+                accountCheck(bundle).then((ok) => ok ? fhirAxios.create(bundle) : null).then((results) => {
+                    if (!results) return
                     recordSaved(req, results)
                     if (results.entry && results.entry.length > 0 && results.entry[0].response.location) {
                         req.body.subject = {reference: results.entry[0].response.location}

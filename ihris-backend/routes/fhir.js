@@ -13,9 +13,34 @@ const { JSDOM } = require('jsdom')
 const createDOMPurify = require('dompurify')
 const outcomes = ihrissmartrequire('config/operationOutcomes')
 const logger = require('../winston')
+const accountRoles = require('../modules/accountRoles')
 
 const window = new JSDOM('').window
 const DOMPurify = createDOMPurify(window)
+
+// Accounts, roles and tasks: who may give roles and manage accounts
+// (modules/accountRoles.js). Runs before the handlers below.
+const checkAccountRoles = (req, res, next) => {
+  if ( !req.user ) return next()
+  const deleting = req.method === "DELETE"
+  const type = deleting ? req.params.resource : ( req.body && req.body.resourceType )
+  if ( !accountRoles.needsStored( type ) && !accountRoles.needsStored( req.params.resource ) ) return next()
+  const id = deleting ? req.params.id : ( req.method === "PUT" ? ( req.body && req.body.id ) || req.params.id : null )
+  accountRoles.stored( deleting ? req.params.resource : type, id ).then( (previous) => {
+    const why = accountRoles.refusal( req.user, deleting ? null : req.body, previous )
+    if ( !why ) return next()
+    fhirAudit.record( req, { code: deleting ? "delete" : ( req.method === "PUT" ? "update" : "create" ),
+      what: ( type || req.params.resource ) + ( id ? "/" + id : "" ), success: false, error: why } )
+    let outcome = { resourceType: "OperationOutcome", issue: [ { severity: "error", code: "forbidden", diagnostics: why } ] }
+    return res.status(403).json( outcome )
+  } ).catch( (err) => {
+    logger.error( "Account and role check failed: " + err.message )
+    return res.status(500).json( outcomes.ERROR )
+  } )
+}
+router.post("/:resource", checkAccountRoles)
+router.put("/:resource/:id", checkAccountRoles)
+router.delete("/:resource/:id", checkAccountRoles)
 
 router.get("/:resource/:id?", (req, res, next) => {
   if ( req.params.resource.startsWith('$') || ( req.params.id && req.params.id.startsWith('$') ) ) {
